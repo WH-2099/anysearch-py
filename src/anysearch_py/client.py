@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from importlib.metadata import version
 from itertools import count
 from typing import Any, ClassVar, Self
@@ -26,8 +27,11 @@ from .models import (
     GetSubDomainsArguments,
     GetSubDomainsRequest,
     JsonObject,
+    JSONRPCRequest,
+    JSONRPCResponse,
     JsonValue,
     MCPArguments,
+    MCPListToolsResult,
     MCPToolCall,
     MCPToolResponse,
     MCPToolResult,
@@ -43,11 +47,22 @@ from .models import (
     ToolName,
     Zone,
 )
+from .registration import (
+    BotChallengeResponse,
+    BotRegistrationRequest,
+    BotRegistrationResponse,
+    EmailRegistrationRequest,
+    EmailRegistrationResponse,
+)
 
 API_BASE_URL = "https://api.anysearch.com"
 REST_SEARCH_PATH = "/v1/search"
 REST_EXTRACT_PATH = "/v1/extract"
 REST_SUB_DOMAINS_PATH = "/v1/sub-domains"
+EMAIL_REGISTER_PATH = "/v1/auth/email/register"
+BOT_CHALLENGE_PATH = "/v1/api/bot/challenge"
+BOT_REGISTER_PATH = "/v1/api/bot/register"
+_REGISTRATION_PATHS = {EMAIL_REGISTER_PATH, BOT_CHALLENGE_PATH, BOT_REGISTER_PATH}
 MCP_PATH = "/mcp"
 MCP_CLIENT = "mcp/1.0.0"
 USER_AGENT = f"anysearch-py/{version('anysearch-py')}"
@@ -71,9 +86,19 @@ class _HTTPClient:
     api_key: str | None = field(default=None, repr=False)
     base_url: str = API_BASE_URL
     user_agent: str = USER_AGENT
+    timeout: InitVar[Timeout] = DEFAULT_TIMEOUT
+    retries: InitVar[Retry | bool | int] = DEFAULT_RETRIES
+    http: Any = field(default=None, repr=False)
+    owns_http: bool = field(init=False, repr=False)
+    _pool_type: ClassVar[type[urllib3.PoolManager | urllib3.AsyncPoolManager]]
     _mcp_client: ClassVar[str | None] = None
 
-    def _headers(self) -> dict[str, str]:
+    def __post_init__(self, timeout: Timeout, retries: Retry | bool | int) -> None:
+        self.owns_http = self.http is None
+        if self.owns_http:
+            self.http = self._pool_type(timeout=timeout, retries=retries)
+
+    def _headers(self, path: str) -> dict[str, str]:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -81,7 +106,8 @@ class _HTTPClient:
         }
         if self._mcp_client:
             headers["X-Anysearch-Client"] = self._mcp_client
-        if self.api_key:
+        endpoint = "/" + path.partition("?")[0].strip("/")
+        if self.api_key and endpoint not in _REGISTRATION_PATHS:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
@@ -89,73 +115,47 @@ class _HTTPClient:
         return f"{self.base_url.rstrip('/')}/{path.lstrip('/')}"
 
     @staticmethod
-    def _response_headers(response: Any) -> dict[str, str]:
-        headers = getattr(response, "headers", None)
-        return (
-            {str(key): str(value) for key, value in headers.items()}
-            if hasattr(headers, "items")
-            else {}
-        )
+    def _decode_response(response: Any, raw: bytes) -> Any:
+        status = response.status
+        success = HTTP_OK_MIN <= status < HTTP_REDIRECT_MIN
+        try:
+            payload = json.loads(raw.decode())
+        except ValueError as exc:
+            if success:
+                msg = "response body is not valid JSON"
+                raise ResponseDecodeError(msg, raw=raw) from exc
+            payload = raw
 
-    @staticmethod
-    def _request_id_from_headers(headers: Mapping[str, str]) -> str | None:
-        return next(
-            (value for key, value in headers.items() if key.lower() == "x-request-id"),
-            None,
-        )
-
-    def _backfill_request_id(self, response: Any, payload: Any) -> Any:
-        if (
-            not isinstance(payload, dict)
-            or ("code" not in payload and "jsonrpc" not in payload)
-            or payload.get("request_id")
-        ):
+        # The registration gateway can append its ID after the proxy's ID.
+        header_ids = response.headers.get("X-Request-ID", "")
+        request_id = header_ids.rpartition(",")[2].strip() or None
+        if isinstance(payload, dict) and ("code" in payload or "jsonrpc" in payload):
+            data = payload.get("data")
+            nested_id = data.get("request_id") if isinstance(data, dict) else None
+            if isinstance(nested_id, str) and nested_id:
+                request_id = nested_id
+            if request_id and not payload.get("request_id"):
+                payload["request_id"] = request_id
+        if success:
             return payload
-        request_id = self._request_id_from_headers(self._response_headers(response))
-        return {**payload, "request_id": request_id} if request_id else payload
-
-    def _raise_for_http_status(self, response: Any, payload: Any) -> None:
-        status = int(getattr(response, "status", 0))
-        if HTTP_OK_MIN <= status < HTTP_REDIRECT_MIN:
-            return
 
         details = APIErrorDetails.from_payload(
             payload,
             fallback_message=f"HTTP {status} response from AnySearch",
-        )
-        response_headers = self._response_headers(response)
-        request_id = details.request_id or self._request_id_from_headers(
-            response_headers
         )
         raise HTTPStatusError(
             details.message,
             status=status,
             code=details.code,
             error_code=details.error_code,
-            request_id=request_id,
+            request_id=details.request_id or request_id,
             data=details.data,
-            headers=response_headers,
+            headers=dict(response.headers),
         )
 
 
 class _SyncHTTPClient(_HTTPClient):
-    def __init__(
-        self,
-        *,
-        api_key: str | None = None,
-        base_url: str = API_BASE_URL,
-        timeout: Timeout = DEFAULT_TIMEOUT,
-        retries: Retry | bool | int = DEFAULT_RETRIES,
-        user_agent: str = USER_AGENT,
-        http: Any | None = None,
-    ) -> None:
-        super().__init__(api_key=api_key, base_url=base_url, user_agent=user_agent)
-        self.http = (
-            http
-            if http is not None
-            else urllib3.PoolManager(timeout=timeout, retries=retries)
-        )
-        self.owns_http = http is None
+    _pool_type = urllib3.PoolManager
 
     def __enter__(self) -> Self:
         return self
@@ -180,43 +180,18 @@ class _SyncHTTPClient(_HTTPClient):
             response = self.http.request(
                 method,
                 self._url(path),
-                headers=self._headers(),
+                headers=self._headers(path),
                 json=payload,
                 fields=fields,
             )
+            return self._decode_response(response, response.data)
         except urllib3.exceptions.HTTPError as exc:
             msg = "AnySearch HTTP request failed"
             raise TransportError(msg, cause=exc) from exc
 
-        try:
-            decoded = response.json()
-        except ValueError as exc:
-            raw = getattr(response, "data", None)
-            self._raise_for_http_status(response, raw)
-            msg = "response body is not valid JSON"
-            raise ResponseDecodeError(msg, raw=raw) from exc
-        self._raise_for_http_status(response, decoded)
-        return self._backfill_request_id(response, decoded)
-
 
 class _AsyncHTTPClient(_HTTPClient):
-    def __init__(
-        self,
-        *,
-        api_key: str | None = None,
-        base_url: str = API_BASE_URL,
-        timeout: Timeout = DEFAULT_TIMEOUT,
-        retries: Retry | bool | int = DEFAULT_RETRIES,
-        user_agent: str = USER_AGENT,
-        http: Any | None = None,
-    ) -> None:
-        super().__init__(api_key=api_key, base_url=base_url, user_agent=user_agent)
-        self.http = (
-            http
-            if http is not None
-            else urllib3.AsyncPoolManager(timeout=timeout, retries=retries)
-        )
-        self.owns_http = http is None
+    _pool_type = urllib3.AsyncPoolManager
 
     async def __aenter__(self) -> Self:
         return self
@@ -241,23 +216,14 @@ class _AsyncHTTPClient(_HTTPClient):
             response = await self.http.request(
                 method,
                 self._url(path),
-                headers=self._headers(),
+                headers=self._headers(path),
                 json=payload,
                 fields=fields,
             )
+            return self._decode_response(response, await response.data)
         except urllib3.exceptions.HTTPError as exc:
             msg = "AnySearch HTTP request failed"
             raise TransportError(msg, cause=exc) from exc
-
-        try:
-            decoded = await response.json()
-        except ValueError as exc:
-            raw = await response.data
-            self._raise_for_http_status(response, raw)
-            msg = "response body is not valid JSON"
-            raise ResponseDecodeError(msg, raw=raw) from exc
-        self._raise_for_http_status(response, decoded)
-        return self._backfill_request_id(response, decoded)
 
 
 class Client(_SyncHTTPClient):
@@ -307,31 +273,47 @@ class Client(_SyncHTTPClient):
         )
         return SubDomainsResponse.from_payload(payload)
 
+    def register_email(self, email: str) -> EmailRegistrationResponse:
+        request = EmailRegistrationRequest(email=email)
+        payload = self.request_json("POST", EMAIL_REGISTER_PATH, request.to_payload())
+        return EmailRegistrationResponse.from_payload(payload)
 
-class MCPClient(_SyncHTTPClient):
-    """Synchronous AnySearch MCP tools/call client."""
+    def get_bot_challenge(self) -> BotChallengeResponse:
+        payload = self.request_json("POST", BOT_CHALLENGE_PATH, {})
+        return BotChallengeResponse.from_payload(payload)
 
+    def register_bot(self, challenge_id: str, answer: str) -> BotRegistrationResponse:
+        request = BotRegistrationRequest(challenge_id=challenge_id, answer=answer)
+        payload = self.request_json("POST", BOT_REGISTER_PATH, request.to_payload())
+        return BotRegistrationResponse.from_payload(payload)
+
+
+@dataclass(kw_only=True)
+class _MCPClient(_HTTPClient):
     _mcp_client = MCP_CLIENT
+    ids: count[int] = field(default_factory=lambda: count(1), init=False, repr=False)
 
-    def __init__(
-        self,
-        *,
-        api_key: str | None = None,
-        base_url: str = API_BASE_URL,
-        timeout: Timeout = DEFAULT_TIMEOUT,
-        retries: Retry | bool | int = DEFAULT_RETRIES,
-        user_agent: str = USER_AGENT,
-        http: Any | None = None,
-    ) -> None:
-        super().__init__(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=timeout,
-            retries=retries,
-            user_agent=user_agent,
-            http=http,
+    def _list_request(self, cursor: str | None) -> JSONRPCRequest[JsonObject]:
+        return JSONRPCRequest[JsonObject](
+            id=next(self.ids),
+            method="tools/list",
+            params={} if cursor is None else {"cursor": cursor},
         )
-        self.ids = count(1)
+
+
+class MCPClient(_MCPClient, _SyncHTTPClient):
+    """Synchronous AnySearch MCP client."""
+
+    def _rpc[ParamsT, DataT](
+        self, request: JSONRPCRequest[ParamsT], response: type[JSONRPCResponse[DataT]]
+    ) -> DataT:
+        payload = self.request_json("POST", MCP_PATH, request.to_payload())
+        return response.from_payload(payload, expected_id=request.id)
+
+    def list_tools(self, *, cursor: str | None = None) -> MCPListToolsResult:
+        return self._rpc(
+            self._list_request(cursor), JSONRPCResponse[MCPListToolsResult]
+        )
 
     def call_tool(
         self,
@@ -339,13 +321,7 @@ class MCPClient(_SyncHTTPClient):
         arguments: Mapping[str, JsonValue] | None = None,
     ) -> MCPToolResult:
         tool_call = MCPToolCall.from_arguments(tool, arguments)
-        request_id = next(self.ids)
-        payload = self.request_json(
-            "POST",
-            MCP_PATH,
-            tool_call.to_request(request_id).to_payload(),
-        )
-        return MCPToolResponse.from_payload(payload, expected_id=request_id)
+        return self._rpc(tool_call.to_request(next(self.ids)), MCPToolResponse)
 
     def search(
         self,
@@ -354,7 +330,7 @@ class MCPClient(_SyncHTTPClient):
         domain: Domain | str | None = None,
         sub_domain: str | None = None,
         sub_domain_params: Mapping[str, JsonValue] | None = None,
-        max_results: int | None = None,
+        max_results: float | None = None,
     ) -> str:
         args = SearchArguments.from_input(
             query,
@@ -449,31 +425,40 @@ class AsyncClient(_AsyncHTTPClient):
         )
         return SubDomainsResponse.from_payload(payload)
 
-
-class AsyncMCPClient(_AsyncHTTPClient):
-    """Asynchronous AnySearch MCP tools/call client."""
-
-    _mcp_client = MCP_CLIENT
-
-    def __init__(
-        self,
-        *,
-        api_key: str | None = None,
-        base_url: str = API_BASE_URL,
-        timeout: Timeout = DEFAULT_TIMEOUT,
-        retries: Retry | bool | int = DEFAULT_RETRIES,
-        user_agent: str = USER_AGENT,
-        http: Any | None = None,
-    ) -> None:
-        super().__init__(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=timeout,
-            retries=retries,
-            user_agent=user_agent,
-            http=http,
+    async def register_email(self, email: str) -> EmailRegistrationResponse:
+        request = EmailRegistrationRequest(email=email)
+        payload = await self.request_json(
+            "POST", EMAIL_REGISTER_PATH, request.to_payload()
         )
-        self.ids = count(1)
+        return EmailRegistrationResponse.from_payload(payload)
+
+    async def get_bot_challenge(self) -> BotChallengeResponse:
+        payload = await self.request_json("POST", BOT_CHALLENGE_PATH, {})
+        return BotChallengeResponse.from_payload(payload)
+
+    async def register_bot(
+        self, challenge_id: str, answer: str
+    ) -> BotRegistrationResponse:
+        request = BotRegistrationRequest(challenge_id=challenge_id, answer=answer)
+        payload = await self.request_json(
+            "POST", BOT_REGISTER_PATH, request.to_payload()
+        )
+        return BotRegistrationResponse.from_payload(payload)
+
+
+class AsyncMCPClient(_MCPClient, _AsyncHTTPClient):
+    """Asynchronous AnySearch MCP client."""
+
+    async def _rpc[ParamsT, DataT](
+        self, request: JSONRPCRequest[ParamsT], response: type[JSONRPCResponse[DataT]]
+    ) -> DataT:
+        payload = await self.request_json("POST", MCP_PATH, request.to_payload())
+        return response.from_payload(payload, expected_id=request.id)
+
+    async def list_tools(self, *, cursor: str | None = None) -> MCPListToolsResult:
+        return await self._rpc(
+            self._list_request(cursor), JSONRPCResponse[MCPListToolsResult]
+        )
 
     async def call_tool(
         self,
@@ -481,13 +466,7 @@ class AsyncMCPClient(_AsyncHTTPClient):
         arguments: Mapping[str, JsonValue] | None = None,
     ) -> MCPToolResult:
         tool_call = MCPToolCall.from_arguments(tool, arguments)
-        request_id = next(self.ids)
-        payload = await self.request_json(
-            "POST",
-            MCP_PATH,
-            tool_call.to_request(request_id).to_payload(),
-        )
-        return MCPToolResponse.from_payload(payload, expected_id=request_id)
+        return await self._rpc(tool_call.to_request(next(self.ids)), MCPToolResponse)
 
     async def search(
         self,
@@ -496,7 +475,7 @@ class AsyncMCPClient(_AsyncHTTPClient):
         domain: Domain | str | None = None,
         sub_domain: str | None = None,
         sub_domain_params: Mapping[str, JsonValue] | None = None,
-        max_results: int | None = None,
+        max_results: float | None = None,
     ) -> str:
         args = SearchArguments.from_input(
             query,

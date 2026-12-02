@@ -42,6 +42,7 @@ from tests.support import (
     opened_client,
     resolve,
     sample,
+    tool_schemas,
 )
 
 
@@ -139,9 +140,9 @@ async def test_rest_domains(
         (
             "search",
             ("pytest",),
-            {"max_results": 1},
+            {"max_results": 1.5},
             "search",
-            {"query": "pytest", "max_results": 1},
+            {"query": "pytest", "max_results": 1.5},
             "mcp_search",
         ),
         (
@@ -231,7 +232,7 @@ async def test_rest_domains(
         (
             "get_sub_domains",
             (),
-            {"domain": "code"},
+            {"domain": "code", "domains": []},
             "get_sub_domains",
             {"domain": "code"},
             "mcp_domains",
@@ -239,7 +240,7 @@ async def test_rest_domains(
         (
             "get_sub_domains",
             (),
-            {"domains": ["code", "finance"]},
+            {"domain": "unused", "domains": ["code", "finance"]},
             "get_sub_domains",
             {"domains": ["code", "finance"]},
             "mcp_domains",
@@ -336,6 +337,63 @@ async def test_call_tool_preserves_metadata_and_increments_ids(
             == sample("mcp_extract")["body"]["result"]["structuredContent"]
         )
         assert result.meta == sample("mcp_extract")["body"]["result"]["_meta"]
+
+
+async def test_discover_and_call_an_advertised_tool(
+    mcp_client: MCPClient | AsyncMCPClient, server: HTTPServer
+) -> None:
+    server.expect_ordered_request(
+        "/mcp",
+        method="POST",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {},
+        },
+    ).respond_with_json({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"tools": list(tool_schemas().values()), "nextCursor": "page-two"},
+    })
+    page = await resolve(mcp_client.list_tools())
+    extract = next(tool for tool in page.tools if tool.name == "extract")
+    assert extract.output_schema == tool_schemas()["extract"]["outputSchema"]
+    assert extract.annotations == tool_schemas()["extract"]["annotations"]
+    server.expect_ordered_request(
+        "/mcp",
+        method="POST",
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {"cursor": "page-two"},
+        },
+    ).respond_with_json({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "tools": [{"name": "future_tool", "inputSchema": {"type": "object"}}]
+        },
+    })
+    page = await resolve(mcp_client.list_tools(cursor=page.next_cursor))
+    assert page.next_cursor is None
+    server.expect_ordered_request(
+        "/mcp",
+        method="POST",
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "future_tool", "arguments": {}},
+        },
+    ).respond_with_json({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {"content": [{"type": "text", "text": "done"}]},
+    })
+    result = await resolve(mcp_client.call_tool(page.tools[0].name))
+    assert result.text == "done"
 
 
 async def test_headers_and_base_url(

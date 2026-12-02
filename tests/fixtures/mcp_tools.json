@@ -1,5 +1,5 @@
 {
-  "captured_at": "2026-10-28",
+  "captured_at": "2026-12-02",
   "protocolVersion": "2025-11-25",
   "serverInfo": {
     "name": "anysearch-mcp-server",
@@ -7,10 +7,16 @@
   },
   "tools": [
     {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
       "inputSchema": {
         "properties": {
           "queries": {
-            "description": "Array of search requests (max 5). Each item follows the search tool schema: query is required; domain, sub_domain, sub_domain_params are optional. For general queries, omit all domain fields. For vertical queries, domain + sub_domain + sub_domain_params MUST come from get_sub_domains(domain=<domain>) output.",
+            "description": "Array of search requests (max 5). Each item follows the search tool schema: query is required; domain, sub_domain, sub_domain_params are optional. For general queries, omit all domain fields. For vertical queries, domain + sub_domain + sub_domain_params MUST come from get_sub_domains output.",
             "items": {
               "additionalProperties": true,
               "type": "object"
@@ -27,6 +33,12 @@
       "name": "batch_search"
     },
     {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
       "inputSchema": {
         "properties": {
           "url": {
@@ -61,10 +73,16 @@
       }
     },
     {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
       "inputSchema": {
         "properties": {
           "domain": {
-            "description": "Filter by a single domain. Mutually exclusive with domains array.",
+            "description": "Filter by a single domain. Ignored if domains is provided.",
             "enum": [
               "academic",
               "agriculture",
@@ -120,6 +138,12 @@
       "name": "get_sub_domains"
     },
     {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -158,10 +182,16 @@
       "name": "score"
     },
     {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
       "inputSchema": {
         "properties": {
           "domain": {
-            "description": "OPTIONAL. Domain for vertical routing. Omit entirely for general search (Path 1). When provided (Path 2), you MUST first call get_sub_domains(domain=<domain>) to obtain valid sub_domain and params \u2014 never guess them.",
+            "description": "OPTIONAL. Domain for vertical routing. Omit entirely for general search (Path 1). When provided (Path 2), you MUST first call get_sub_domains to obtain valid sub_domain and params \u2014 never guess them.",
             "enum": [
               "academic",
               "agriculture",
@@ -200,7 +230,7 @@
           },
           "sub_domain_params": {
             "additionalProperties": true,
-            "description": "OPTIONAL. Structured params from get_sub_domains params column. Only used with vertical search (Path 2). MUST obtain values from get_sub_domains \u2014 NEVER invent.",
+            "description": "OPTIONAL. Structured params from the get_sub_domains Parameters list. Only used with vertical search (Path 2). MUST obtain values from get_sub_domains \u2014 NEVER invent.",
             "properties": {},
             "type": "object"
           }

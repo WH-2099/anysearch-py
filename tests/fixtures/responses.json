@@ -245,6 +245,34 @@
       "label": "mcp-search-missing-query",
       "status": 200
     },
+    "mcp_partial_batch": {
+      "auth": "authenticated",
+      "body": {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "result": {
+          "_meta": {
+            "request_ids": [
+              "35c32a57fc2c4697bda83f151c9fc3be",
+              "8b0fe4d942b1475d8d53f211884101ba"
+            ]
+          },
+          "content": [
+            {
+              "text": "## Query 1: Where is the official Python documentation?\n\n## Search Results (1 results, 813ms)\n\n### 1. Python 3.15.2 documentation\n- **URL**: https://docs.python.org/\n- This is the official documentation for Python 3.15.2. Documentation sections: What's new in Python 3.15? Or all \"What's new\" documents since Python 2.0 ...\n\n```yaml\nrequest_id: 35c32a57fc2c4697bda83f151c9fc3be\n```\n\n---\n\n## Query 2: World wheat production\n\nSearch failed: Missing required params for tag 'agriculture.stats': item.\n",
+              "type": "text"
+            }
+          ]
+        }
+      },
+      "captured_at": "2026-12-02",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "cf3d5e2fdccf482f9bcb90ab69dcd65e"
+      },
+      "label": "Python documentation and a missing agriculture parameter",
+      "status": 200
+    },
     "mcp_score": {
       "auth": "authenticated",
       "body": {
@@ -519,6 +547,23 @@
       "label": "domains",
       "status": 200
     },
+    "rest_expired_challenge": {
+      "auth": "anonymous",
+      "body": {
+        "code": 410,
+        "data": {
+          "request_id": "9db538d4358e42fb9fb6a141b9cbbb68"
+        },
+        "message": "Challenge expired or already consumed."
+      },
+      "captured_at": "2026-12-02",
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "83fa10bc37b74804894b8ec17b6c58dc, 9db538d4358e42fb9fb6a141b9cbbb68"
+      },
+      "label": "invalid challenge ID",
+      "status": 410
+    },
     "rest_extract": {
       "auth": "authenticated",
       "body": {
@@ -552,6 +597,21 @@
       },
       "label": "auth-search",
       "status": 401
+    },
+    "rest_invalid_email": {
+      "auth": "anonymous",
+      "body": {
+        "code": 40001,
+        "data": null,
+        "message": "invalid_email"
+      },
+      "captured_at": "2026-12-02",
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "40916798ce654be0a4618dba67b22705, 40916798ce654be0a4618dba67b22705"
+      },
+      "label": "invalid email address",
+      "status": 200
     },
     "rest_invalid_url": {
       "auth": "authenticated",

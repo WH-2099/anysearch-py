@@ -11,7 +11,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    HttpUrl,
     StrictBool,
     StrictFloat,
     StrictInt,
@@ -41,6 +40,7 @@ SubDomainName = Annotated[
 ]
 
 _JSON_VALUE = TypeAdapter(JsonValue)
+_EXTRACT_BODY_LIMIT = 16 * 1024
 
 
 class StrictRequestModel(BaseModel):
@@ -49,7 +49,7 @@ class StrictRequestModel(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         frozen=True,
-        populate_by_name=True,
+        validate_by_name=True,
         validate_default=True,
         allow_inf_nan=False,
     )
@@ -68,7 +68,7 @@ class ResponseModel(BaseModel):
     model_config = ConfigDict(
         extra="allow",
         frozen=True,
-        populate_by_name=True,
+        validate_by_name=True,
         validate_default=True,
     )
 
@@ -98,7 +98,7 @@ class SearchTag(StrEnum):
     ACADEMIC_DATASET = "academic.dataset"
     ACADEMIC_PAPER = "academic.paper"
     ACADEMIC_PERSON = "academic.person"
-    AGRICULTURE_FAO = "agriculture.fao"
+    AGRICULTURE_STATS = "agriculture.stats"
     BUSINESS_COMPANY = "business.company"
     BUSINESS_JOBS = "business.jobs"
     BUSINESS_PEOPLE = "business.people"
@@ -126,9 +126,10 @@ class SearchTag(StrEnum):
     LEGAL_JUDICIAL = "legal.judicial"
     LEGAL_LEGISLATION = "legal.legislation"
     RESOURCE_IMAGE = "resource.image"
-    SECURITY_INTEL = "security.intel"
-    SECURITY_NOISE = "security.noise"
-    SECURITY_SCAN = "security.scan"
+    RESOURCE_VIDEO = "resource.video"
+    SECURITY_ASSET = "security.asset"
+    SECURITY_MALWARE = "security.malware"
+    SECURITY_THREAT_INTEL = "security.threat_intel"
     SECURITY_VULN = "security.vuln"
     SOCIAL_MEDIA_SOCIAL_MEDIA = "social_media.social_media"
     TRAVEL_FLIGHT = "travel.flight"
@@ -200,7 +201,7 @@ class SearchResult(ResponseModel):
     """One REST search result."""
 
     title: str
-    url: HttpUrl
+    url: AnyHttpUrl
     snippet: str | None = None
     content: str | None = None
 
@@ -324,14 +325,23 @@ class SearchResponse(APIEnvelope[SearchData]):
     data: SearchData
 
 
-class ExtractRequest(StrictRequestModel):
-    """REST /v1/extract request."""
-
+class _ExtractURL(StrictRequestModel):
     url: AnyHttpUrl
 
     @classmethod
     def from_url(cls, url: str) -> Self:
         return cls.model_validate({"url": url})
+
+
+class ExtractRequest(_ExtractURL):
+    """REST /v1/extract request."""
+
+    @model_validator(mode="after")
+    def validate_body_size(self) -> Self:
+        if len(self.model_dump_json().encode()) > _EXTRACT_BODY_LIMIT:
+            msg = "extract request body exceeds 16 KiB"
+            raise ValueError(msg)
+        return self
 
 
 class ExtractData(ResponseModel):
@@ -344,9 +354,7 @@ class ExtractResponse(APIEnvelope[ExtractData]):
     data: ExtractData
 
 
-class GetSubDomainsRequest(StrictRequestModel):
-    """REST /v1/sub-domains selectors."""
-
+class _DomainSelector(StrictRequestModel):
     domain: NonEmptyString | None = None
     domains: tuple[NonEmptyString, ...] | None = Field(default=None, min_length=1)
 
@@ -367,6 +375,10 @@ class GetSubDomainsRequest(StrictRequestModel):
             },
         )
 
+
+class GetSubDomainsRequest(_DomainSelector):
+    """REST /v1/sub-domains selectors."""
+
     @model_validator(mode="after")
     def validate_domain_selector(self) -> Self:
         if (self.domain is None) == (self.domains is None):
@@ -382,7 +394,7 @@ class GetSubDomainsRequest(StrictRequestModel):
 class SubDomainParameter(ResponseModel):
     description: str
     required: StrictBool
-    sort_order: StrictInt
+    sort_order: StrictInt | None = None
 
 
 class SubDomain(ResponseModel):
@@ -423,7 +435,7 @@ class SearchArguments(MCPArguments):
     domain: Domain | None = None
     sub_domain: SubDomainName | None = None
     sub_domain_params: JsonObject | None = None
-    max_results: StrictInt | None = Field(default=None, ge=1, le=10)
+    max_results: StrictInt | StrictFloat | None = Field(default=None, ge=1, le=10)
 
     @classmethod
     def from_input(
@@ -433,7 +445,7 @@ class SearchArguments(MCPArguments):
         domain: Domain | str | None = None,
         sub_domain: str | None = None,
         sub_domain_params: Mapping[str, JsonValue] | None = None,
-        max_results: int | None = None,
+        max_results: float | None = None,
     ) -> SearchArguments:
         modifiers = {
             key: value
@@ -519,7 +531,7 @@ class BatchSearchArguments(MCPArguments):
         return cls(queries=tuple(items))
 
 
-class GetSubDomainsArguments(GetSubDomainsRequest, MCPArguments):
+class GetSubDomainsArguments(_DomainSelector, MCPArguments):
     """MCP get_sub_domains tool arguments."""
 
     tool_name = ToolName.GET_SUB_DOMAINS
@@ -527,8 +539,22 @@ class GetSubDomainsArguments(GetSubDomainsRequest, MCPArguments):
     domain: Domain | None = None
     domains: tuple[Domain, ...] | None = Field(default=None, min_length=1, max_length=5)
 
+    @model_validator(mode="before")
+    @classmethod
+    def select_domains(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            domains = value.get("domains")
+            if isinstance(domains, list | tuple):
+                if domains:
+                    return {**value, "domain": None}
+                value = {**value, "domains": None}
+            if value.get("domain") is None and value.get("domains") is None:
+                msg = "provide domain or domains"
+                raise ValueError(msg)
+        return value
 
-class ExtractArguments(ExtractRequest, MCPArguments):
+
+class ExtractArguments(_ExtractURL, MCPArguments):
     """MCP extract tool arguments."""
 
     tool_name = ToolName.EXTRACT
@@ -568,6 +594,21 @@ class MCPContentBlock(ResponseModel):
             msg = "MCP text content must include text"
             raise ValueError(msg)
         return self
+
+
+class MCPTool(ResponseModel):
+    """A tool advertised by the remote AnySearch server."""
+
+    name: str
+    description: str | None = None
+    input_schema: JsonObject = Field(alias="inputSchema")
+    output_schema: JsonObject | None = Field(default=None, alias="outputSchema")
+    annotations: JsonObject | None = None
+
+
+class MCPListToolsResult(ResponseModel):
+    tools: tuple[MCPTool, ...]
+    next_cursor: str | None = Field(default=None, alias="nextCursor")
 
 
 class MCPToolResult(ResponseModel):
@@ -635,46 +676,44 @@ class JSONRPCResponse[DataT](ResponseModel):
             raise ResponseValidationError(msg, payload=self.model_dump(mode="json"))
         return self.result
 
-
-class MCPToolResponse(JSONRPCResponse[MCPToolResult]):
-    """Successful MCP tools/call response."""
-
     @classmethod
     def from_payload(
         cls,
         payload: Any,
         *,
         expected_id: int | str | None = None,
-    ) -> MCPToolResult:
+    ) -> DataT:
         try:
             response = cls.model_validate(payload)
         except ValidationError as exc:
-            msg = "MCP response does not match JSON-RPC tools/call schema"
+            msg = "MCP response does not match the JSON-RPC schema"
             raise ResponseValidationError(msg, payload=payload) from exc
         if expected_id is not None and response.id != expected_id:
             msg = "MCP response id does not match request id"
             raise ResponseValidationError(msg, payload=payload)
-        result = response.unwrap()
-        result.raise_if_error(request_id=response.request_id)
+        return response.unwrap()
+
+
+class MCPToolResponse(JSONRPCResponse[MCPToolResult]):
+    """Successful MCP tools/call response."""
+
+    def unwrap(self) -> MCPToolResult:
+        result = super().unwrap()
+        result.raise_if_error(request_id=self.request_id)
         return result
 
 
-class JSONRPCToolCallParams(StrictRequestModel):
-    name: ToolName
-    arguments: JsonObject
-
-
-class JSONRPCToolCallRequest(StrictRequestModel):
+class JSONRPCRequest[ParamsT](StrictRequestModel):
     jsonrpc: Literal["2.0"] = "2.0"
     id: StrictInt
-    method: Literal["tools/call"] = "tools/call"
-    params: JSONRPCToolCallParams
+    method: str
+    params: ParamsT
 
 
 class MCPToolCall(StrictRequestModel):
     """MCP tool call before JSON-RPC wrapping."""
 
-    name: ToolName
+    name: ToolName | NonEmptyString
     arguments: JsonObject = Field(default_factory=dict)
 
     @classmethod
@@ -699,10 +738,8 @@ class MCPToolCall(StrictRequestModel):
         )
 
     def to_request(self, request_id: int) -> JSONRPCToolCallRequest:
-        return JSONRPCToolCallRequest(
-            id=request_id,
-            params=JSONRPCToolCallParams(
-                name=self.name,
-                arguments=self.arguments,
-            ),
-        )
+        return JSONRPCToolCallRequest(id=request_id, params=self)
+
+
+class JSONRPCToolCallRequest(JSONRPCRequest[MCPToolCall]):
+    method: Literal["tools/call"] = "tools/call"

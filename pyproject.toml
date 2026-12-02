@@ -1,6 +1,6 @@
 [project]
 name = 'anysearch-py'
-version = "0.3.1"
+version = "0.4.0"
 description = 'Typed Python client for AnySearch.'
 readme = 'README.md'
 license = 'MIT'
@@ -10,8 +10,8 @@ authors = [
 ]
 requires-python = '>=3.14'
 dependencies = [
-    'pydantic>=2.14.1',
-    'urllib3-future>=2.25.904',
+    'pydantic>=2.14.4',
+    'urllib3-future>=2.25.909',
 ]
 
 
@@ -23,19 +23,19 @@ issues = 'https://github.com/WH-2099/anysearch-py/issues'
 [dependency-groups]
 dev = [
     'pytest>=9.2.0',
-    'ruff>=0.17.3',
-    'prek>=0.5.7',
-    'ty>=0.0.93',
-    "pytest-asyncio>=1.4.1",
-    "pytest-httpserver>=1.2.0",
+    'ruff>=0.17.6',
+    'prek>=0.6.0',
+    'ty>=1.0.0',
+    "pytest-asyncio>=1.5.0",
+    "pytest-httpserver>=1.2.1",
     "pytest-cov>=7.1.0",
-    "hypothesis>=6.170.12",
+    "hypothesis>=6.170.27",
     "python-dotenv>=1.2.4",
     "jsonschema>=4.26.0",
 ]
 
 [build-system]
-requires = ['uv_build~=0.13.6']
+requires = ['uv_build~=0.13.12']
 build-backend = 'uv_build'
 
 [tool.uv]
@@ -44,7 +44,7 @@ default-groups = ['dev']
 [tool.ruff]
 fix = true
 preview = true
-required-version = '>=0.17.3'
+required-version = '>=0.17.6'
 
 [tool.ruff.lint]
 select = ['ALL']

@@ -193,6 +193,7 @@ def test_request_models_serialize_payload_matrix(
         (SearchRequest, {"query": "x", "tag": "missing-domain"}),
         (SearchRequest, {"query": "x", "max_results": 11}),
         (SearchRequest, {"query": "x", "max_results": True}),
+        (SearchRequest, {"query": "x", "max_results": 1.5}),
         (SearchRequest, {"query": "x", "params": {"value": float("nan")}}),
         (SearchRequest, {"query": "x", "params": {"value": b"not-json"}}),
         (MCPToolCall, {"name": "search", "arguments": {"value": float("inf")}}),
@@ -200,7 +201,8 @@ def test_request_models_serialize_payload_matrix(
             MCPToolCall,
             {"name": "search", "arguments": {"value": bytearray(b"not-json")}},
         ),
-        (SearchArguments, {"query": "x", "max_results": 1.0}),
+        (SearchArguments, {"query": "x", "max_results": True}),
+        (SearchArguments, {"query": "x", "max_results": 10.5}),
         (SearchArguments, {"query": "x", "domain": "finance"}),
         (SearchArguments, {"query": "x", "sub_domain_params": {"symbol": "AAPL"}}),
         (
@@ -213,7 +215,7 @@ def test_request_models_serialize_payload_matrix(
             },
         ),
         (GetSubDomainsArguments, {}),
-        (GetSubDomainsArguments, {"domain": "finance", "domains": ["health"]}),
+        (GetSubDomainsArguments, {"domains": []}),
         (GetSubDomainsRequest, {}),
         (GetSubDomainsRequest, {"domains": []}),
         (GetSubDomainsRequest, {"domain": " "}),
@@ -416,12 +418,13 @@ def test_search_supports_discovered_tags_and_optional_result_text() -> None:
     request = SearchRequest(query="example", tag="new_domain.new_capability")
     assert request.to_payload()["tag"] == "new_domain.new_capability"
 
+    source_url = "https://example.com/?source=" + "x" * 3000
     response = SearchResponse.from_payload({
         "code": 0,
         "message": "success",
         "data": {
             "results": [
-                {"title": "", "url": "https://example.com"},
+                {"title": "", "url": source_url},
                 {
                     "title": "Markdown",
                     "url": "https://example.com/markdown",
@@ -432,6 +435,7 @@ def test_search_supports_discovered_tags_and_optional_result_text() -> None:
         },
     })
     assert response.data.results[0].snippet is None
+    assert str(response.data.results[0].url) == source_url
     assert response.data.results[0].content is None
     assert response.data.results[1].content == "# Extracted heading"
 
@@ -448,9 +452,40 @@ def test_rest_domain_selectors_preserve_repeated_parameters() -> None:
 
 
 def test_extract_accepts_long_http_urls() -> None:
-    url = "https://example.com/" + "x" * 3000
+    prefix = "https://example.com/"
+    url = prefix + "x" * (16 * 1024 - len('{"url":""}') - len(prefix))
     assert ExtractRequest.from_url(url).to_payload() == {"url": url}
-    assert ExtractArguments.from_url(url).to_tool_call().arguments == {"url": url}
+    with pytest.raises(ValidationError, match="16 KiB"):
+        ExtractRequest.from_url(url + "x")
+    assert ExtractArguments.from_url(url + "x").to_tool_call().arguments == {
+        "url": url + "x"
+    }
+
+
+def test_discovery_accepts_a_parameter_without_display_order() -> None:
+    payload = {
+        "code": 0,
+        "message": "success",
+        "data": {
+            "domains": [
+                {
+                    "domain": "agriculture",
+                    "description": "",
+                    "sub_domains": [
+                        {
+                            "sub_domain": "agriculture.stats",
+                            "description": "",
+                            "params": {
+                                "item": {"description": "Commodity", "required": True}
+                            },
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    capability = SubDomainsResponse.from_payload(payload).data.domains[0].sub_domains[0]
+    assert capability.params["item"].sort_order is None
 
 
 @pytest.mark.parametrize("model", [SearchResponse, ExtractResponse, SubDomainsResponse])

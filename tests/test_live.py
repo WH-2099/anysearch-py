@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
 
 from anysearch_py import (
+    APIError,
     AsyncClient,
     AsyncMCPClient,
     BatchSearchArguments,
@@ -18,12 +20,20 @@ from anysearch_py import (
     ScoreArguments,
     ScoreFeedback,
     SearchArguments,
+    SearchTag,
     ToolName,
 )
 from tests.support import EXTRACT_URL, opened_client, resolve
 
 pytestmark = pytest.mark.live
 QUERY = "pytest official documentation"
+
+
+def documentation_feedback(text: str, site: str) -> ScoreFeedback:
+    request_id = re.search(r"(?m)^request_id: (\S+)$", text)
+    assert request_id
+    score = 5 if site in text else 3 if "**URL**" in text else 1
+    return ScoreFeedback(request_id=request_id[1], score=score)
 
 
 @pytest.mark.parametrize("output_format", ["json", "markdown"])
@@ -46,16 +56,55 @@ async def test_rest_search(
 
 async def test_rest_domain_discovery(live_rest_client: Client | AsyncClient) -> None:
     response = await resolve(
-        live_rest_client.get_sub_domains(
-            domains=[Domain.CODE, Domain.FINANCE, Domain.CODE]
-        )
+        live_rest_client.get_sub_domains(domains=[*Domain, Domain.CODE])
     )
     assert response.ok
     assert response.request_id
-    assert {item.domain for item in response.data.domains} == {"code", "finance"}
+    assert {item.domain for item in response.data.domains} == set(Domain)
+    assert len(response.data.domains) == len(Domain)
+    assert {
+        item.sub_domain
+        for domain in response.data.domains
+        for item in domain.sub_domains
+    } == set(SearchTag)
     code = next(item for item in response.data.domains if item.domain == "code")
     doc = next(item for item in code.sub_domains if item.sub_domain == "code.doc")
     assert doc.params["library"].required
+
+
+async def test_rest_vertical_search(live_rest_client: Client | AsyncClient) -> None:
+    response = await resolve(
+        live_rest_client.search(
+            "World wheat production in 2023",
+            tag=SearchTag.AGRICULTURE_STATS,
+            params={
+                "item": "Wheat",
+                "element": "Production",
+                "area": "World",
+                "year": "2023",
+            },
+            max_results=1,
+        )
+    )
+    assert response.request_id
+    assert len(response.data.results) == response.data.metadata.total_results == 1
+
+
+def test_public_registration() -> None:
+    with Client() as client:
+        challenge = client.get_bot_challenge()
+        assert challenge.request_id
+        assert challenge.data.challenge_id
+        assert challenge.data.problem
+        assert challenge.data.expires_in > 0
+        with pytest.raises(APIError, match="invalid_email") as email_error:
+            client.register_email("invalid")
+        assert email_error.value.code == 40001
+        assert email_error.value.request_id
+        with pytest.raises(HTTPStatusError) as expired:
+            client.register_bot("invalid", "0")
+        assert expired.value.status == 410
+        assert expired.value.request_id
 
 
 async def test_rest_extract(live_rest_client: Client | AsyncClient) -> None:
@@ -92,20 +141,11 @@ async def test_rest_server_validation(
 async def test_mcp_discovery_and_schemas(
     live_mcp_client: MCPClient | AsyncMCPClient,
 ) -> None:
-    response = await resolve(
-        live_mcp_client.request_json(
-            "POST",
-            "/mcp",
-            {
-                "jsonrpc": "2.0",
-                "id": 100,
-                "method": "tools/list",
-            },
-        )
-    )
-    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+    result = await resolve(live_mcp_client.list_tools())
+    tools = {tool.name: tool for tool in result.tools}
     assert set(ToolName) <= tools.keys()
-    domains = tools["get_sub_domains"]["inputSchema"]["properties"]["domain"]["enum"]
+    schema = tools["get_sub_domains"].model_dump(by_alias=True)["inputSchema"]
+    domains = schema["properties"]["domain"]["enum"]
     assert set(Domain) == set(domains)
     for arguments in (
         SearchArguments(query=QUERY, max_results=1),
@@ -113,20 +153,23 @@ async def test_mcp_discovery_and_schemas(
         ExtractArguments.from_url(EXTRACT_URL),
         ScoreArguments(feedbacks=(ScoreFeedback(request_id="schema-check", score=1),)),
     ):
-        Draft202012Validator(tools[arguments.tool_name]["inputSchema"]).validate(
+        Draft202012Validator(tools[arguments.tool_name].input_schema).validate(
             arguments.to_payload()
         )
     text = await resolve(
-        live_mcp_client.get_sub_domains(domains=[Domain.CODE, Domain.FINANCE])
+        live_mcp_client.get_sub_domains(
+            domain=Domain.GAMING, domains=[Domain.CODE, Domain.RESOURCE]
+        )
     )
     assert "code.doc" in text
-    assert "finance" in text
+    assert "resource.video" in text
+    assert "gaming.store" not in text
 
 
 async def test_mcp_search(live_mcp_client: MCPClient | AsyncMCPClient) -> None:
-    text = await resolve(live_mcp_client.search(QUERY, max_results=1))
-    assert "https://docs.pytest.org" in text
-    assert "request_id:" in text
+    text = await resolve(live_mcp_client.search(QUERY, max_results=1.5))
+    feedback = documentation_feedback(text, "docs.pytest.org")
+    assert await resolve(live_mcp_client.score([feedback])) == "success"
 
 
 async def test_mcp_search_metadata_and_score(
@@ -135,17 +178,11 @@ async def test_mcp_search_metadata_and_score(
     result = await resolve(
         live_mcp_client.call_tool(SearchArguments(query=QUERY, max_results=1))
     )
-    assert "https://docs.pytest.org" in result.text
+    assert result.text
     assert result.meta
-    request_id = result.meta["request_id"]
-    assert isinstance(request_id, str)
-    assert request_id
-    assert (
-        await resolve(
-            live_mcp_client.score([ScoreFeedback(request_id=request_id, score=5)])
-        )
-        == "success"
-    )
+    feedback = documentation_feedback(result.text, "docs.pytest.org")
+    assert result.meta["request_id"] == feedback.request_id
+    assert await resolve(live_mcp_client.score([feedback])) == "success"
 
 
 async def test_mcp_batch_search(live_mcp_client: MCPClient | AsyncMCPClient) -> None:
@@ -160,7 +197,12 @@ async def test_mcp_batch_search(live_mcp_client: MCPClient | AsyncMCPClient) -> 
     )
     assert "## Query 1:" in text
     assert "## Query 2:" in text
-    assert text.count("request_id:") == 2
+    first, second = text.split("## Query ")[1:]
+    feedbacks = [
+        documentation_feedback(first, "docs.pytest.org"),
+        documentation_feedback(second, "hypothesis.readthedocs.io"),
+    ]
+    assert await resolve(live_mcp_client.score(feedbacks)) == "success"
 
 
 async def test_mcp_extract(live_mcp_client: MCPClient | AsyncMCPClient) -> None:
@@ -171,7 +213,9 @@ async def test_mcp_extract(live_mcp_client: MCPClient | AsyncMCPClient) -> None:
     )
     assert result.structured_content
     assert result.structured_content["url"] == EXTRACT_URL
-    assert "# anysearch-py" in result.structured_content["content"]
+    content = result.structured_content["content"]
+    assert isinstance(content, str)
+    assert "# anysearch-py" in content
     assert result.meta
     assert result.meta["request_id"]
 

@@ -54,6 +54,20 @@ def test_recorded_mcp_success(name: str) -> None:
     assert response.text == "\n\n".join(block["text"] for block in result["content"])
 
 
+def test_batch_retains_a_failed_query_alongside_its_sibling() -> None:
+    result = MCPToolResponse.from_payload(mcp_payload("mcp_partial_batch"))
+    assert not result.is_error
+    assert result.meta
+    ids = result.meta["request_ids"]
+    assert isinstance(ids, list)
+    assert len(ids) == 2
+    first, second = result.text.split("## Query 2:")
+    assert isinstance(ids[0], str)
+    assert ids[0] in first
+    assert "Search failed:" in second
+    assert "request_id:" not in second
+
+
 @pytest.mark.parametrize("metadata_id", [None, "", 42, "tool-request-id"])
 def test_mcp_tool_error_request_id_precedence(metadata_id: str | int | None) -> None:
     payload = mcp_payload("mcp_missing_query")
@@ -106,7 +120,7 @@ def test_missing_required_result_fields_fail(missing: str) -> None:
 @pytest.mark.parametrize(
     "arguments",
     [
-        SearchArguments(query="pytest", max_results=1),
+        SearchArguments(query="pytest", max_results=1.5),
         SearchArguments(
             query="pytest",
             domain=Domain.CODE,
