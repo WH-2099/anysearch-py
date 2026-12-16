@@ -6,6 +6,7 @@ from jsonschema import Draft202012Validator
 from anysearch_py import (
     BatchSearchArguments,
     Domain,
+    DomainsResponse,
     ExtractArguments,
     ExtractResponse,
     GetSubDomainsArguments,
@@ -16,11 +17,12 @@ from anysearch_py import (
     ScoreFeedback,
     SearchArguments,
     SearchResponse,
+    SearchTag,
     SubDomainsResponse,
     ToolName,
 )
 from anysearch_py.models import MCPArguments
-from tests.support import mcp_payload, sample, tool_schemas
+from tests.support import assert_mcp_domains, mcp_payload, sample, tool_schemas
 
 
 @pytest.mark.parametrize(
@@ -29,17 +31,31 @@ from tests.support import mcp_payload, sample, tool_schemas
         ("rest_search", SearchResponse),
         ("rest_markdown", SearchResponse),
         ("rest_extract", ExtractResponse),
-        ("rest_domains", SubDomainsResponse),
+        ("rest_pdf", ExtractResponse),
+        ("rest_domains", DomainsResponse),
+        ("rest_sub_domains", SubDomainsResponse),
     ],
 )
 def test_recorded_rest_success(
-    name: str, model: type[SearchResponse | ExtractResponse | SubDomainsResponse]
+    name: str,
+    model: type[
+        SearchResponse | ExtractResponse | DomainsResponse | SubDomainsResponse
+    ],
 ) -> None:
     body = sample(name)["body"]
     response = model.from_payload(body)
     assert response.ok
+    response.raise_if_error()
     assert response.request_id == body["request_id"]
-    assert response.data.model_dump(mode="json") == body["data"]
+    assert response.data.model_dump(mode="json", exclude_unset=True) == body["data"]
+
+
+@pytest.mark.parametrize("count", [-1, True, 1.5, "3"])
+def test_domains_reject_invalid_capability_counts(count: object) -> None:
+    body = sample("rest_domains")["body"]
+    body["data"]["domains"][0]["sub_domain_count"] = count
+    with pytest.raises(ResponseValidationError):
+        DomainsResponse.from_payload(body)
 
 
 @pytest.mark.parametrize(
@@ -122,6 +138,11 @@ def test_missing_required_result_fields_fail(missing: str) -> None:
     [
         SearchArguments(query="pytest", max_results=1.5),
         SearchArguments(
+            query="Python news this week",
+            domain=Domain.GENERAL,
+            sub_domain=SearchTag.GENERAL_REALTIME,
+        ),
+        SearchArguments(
             query="pytest",
             domain=Domain.CODE,
             sub_domain="code.doc",
@@ -143,7 +164,8 @@ def test_requests_match_published_mcp_schemas(arguments: MCPArguments) -> None:
 def test_mcp_catalog_and_extract_output_match_published_schemas() -> None:
     schemas = tool_schemas()
     assert set(schemas) == set(ToolName)
-    domain_schema = schemas["get_sub_domains"]["inputSchema"]["properties"]["domain"]
-    assert set(domain_schema["enum"]) == set(Domain)
+    assert_mcp_domains(
+        schemas["search"]["inputSchema"], schemas["get_sub_domains"]["inputSchema"]
+    )
     output = sample("mcp_extract")["body"]["result"]["structuredContent"]
     Draft202012Validator(schemas["extract"]["outputSchema"]).validate(output)

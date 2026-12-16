@@ -7,13 +7,13 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from anysearch_py import (
-    APIError,
     AsyncClient,
     AsyncMCPClient,
     BatchSearchArguments,
     Client,
     Domain,
     ExtractArguments,
+    GetSubDomainsArguments,
     HTTPStatusError,
     JSONRPCError,
     MCPClient,
@@ -23,7 +23,7 @@ from anysearch_py import (
     SearchTag,
     ToolName,
 )
-from tests.support import EXTRACT_URL, opened_client, resolve
+from tests.support import EXTRACT_URL, assert_mcp_domains, opened_client, resolve
 
 pytestmark = pytest.mark.live
 QUERY = "pytest official documentation"
@@ -55,12 +55,18 @@ async def test_rest_search(
 
 
 async def test_rest_domain_discovery(live_rest_client: Client | AsyncClient) -> None:
+    directory = await resolve(live_rest_client.get_domains())
+    assert directory.request_id
+    counts = {item.domain: item.sub_domain_count for item in directory.data.domains}
+    assert counts.keys() == set(Domain)
     response = await resolve(
-        live_rest_client.get_sub_domains(domains=[*Domain, Domain.CODE])
+        live_rest_client.get_sub_domains(domains=[*counts, Domain.CODE])
     )
     assert response.ok
     assert response.request_id
-    assert {item.domain for item in response.data.domains} == set(Domain)
+    assert {
+        item.domain: len(item.sub_domains) for item in response.data.domains
+    } == counts
     assert len(response.data.domains) == len(Domain)
     assert {
         item.sub_domain
@@ -68,8 +74,9 @@ async def test_rest_domain_discovery(live_rest_client: Client | AsyncClient) -> 
         for item in domain.sub_domains
     } == set(SearchTag)
     code = next(item for item in response.data.domains if item.domain == "code")
-    doc = next(item for item in code.sub_domains if item.sub_domain == "code.doc")
-    assert doc.params["library"].required
+    capabilities = {item.sub_domain: item for item in code.sub_domains}
+    assert not capabilities[SearchTag.CODE_DOC].params["library"].required
+    assert {"precision", "read_id"} <= capabilities[SearchTag.CODE_QA].params.keys()
 
 
 async def test_rest_vertical_search(live_rest_client: Client | AsyncClient) -> None:
@@ -90,23 +97,6 @@ async def test_rest_vertical_search(live_rest_client: Client | AsyncClient) -> N
     assert len(response.data.results) == response.data.metadata.total_results == 1
 
 
-def test_public_registration() -> None:
-    with Client() as client:
-        challenge = client.get_bot_challenge()
-        assert challenge.request_id
-        assert challenge.data.challenge_id
-        assert challenge.data.problem
-        assert challenge.data.expires_in > 0
-        with pytest.raises(APIError, match="invalid_email") as email_error:
-            client.register_email("invalid")
-        assert email_error.value.code == 40001
-        assert email_error.value.request_id
-        with pytest.raises(HTTPStatusError) as expired:
-            client.register_bot("invalid", "0")
-        assert expired.value.status == 410
-        assert expired.value.request_id
-
-
 async def test_rest_extract(live_rest_client: Client | AsyncClient) -> None:
     response = await resolve(live_rest_client.extract(EXTRACT_URL))
     assert response.ok
@@ -121,6 +111,7 @@ async def test_rest_extract(live_rest_client: Client | AsyncClient) -> None:
         ("POST", "/v1/search", {}, None),
         ("POST", "/v1/extract", {"url": "ftp://example.com"}, "invalid_extract_url"),
         ("GET", "/v1/sub-domains", None, None),
+        ("GET", "/v1/sub-domains?domain=unknown", None, None),
     ],
 )
 async def test_rest_server_validation(
@@ -144,11 +135,14 @@ async def test_mcp_discovery_and_schemas(
     result = await resolve(live_mcp_client.list_tools())
     tools = {tool.name: tool for tool in result.tools}
     assert set(ToolName) <= tools.keys()
-    schema = tools["get_sub_domains"].model_dump(by_alias=True)["inputSchema"]
-    domains = schema["properties"]["domain"]["enum"]
-    assert set(Domain) == set(domains)
+    assert_mcp_domains(
+        tools["search"].input_schema, tools["get_sub_domains"].input_schema
+    )
     for arguments in (
-        SearchArguments(query=QUERY, max_results=1),
+        GetSubDomainsArguments(domain=Domain.CYBERSECURITY),
+        SearchArguments(
+            query=QUERY, domain=Domain.GENERAL, sub_domain=SearchTag.GENERAL_REALTIME
+        ),
         BatchSearchArguments.from_queries([QUERY]),
         ExtractArguments.from_url(EXTRACT_URL),
         ScoreArguments(feedbacks=(ScoreFeedback(request_id="schema-check", score=1),)),
@@ -162,13 +156,21 @@ async def test_mcp_discovery_and_schemas(
         )
     )
     assert "code.doc" in text
+    assert "code.qa" in text
     assert "resource.video" in text
     assert "gaming.store" not in text
 
 
 async def test_mcp_search(live_mcp_client: MCPClient | AsyncMCPClient) -> None:
-    text = await resolve(live_mcp_client.search(QUERY, max_results=1.5))
-    feedback = documentation_feedback(text, "docs.pytest.org")
+    text = await resolve(
+        live_mcp_client.search(
+            "Latest Python release this week",
+            domain=Domain.GENERAL,
+            sub_domain=SearchTag.GENERAL_REALTIME,
+            max_results=1.5,
+        )
+    )
+    feedback = documentation_feedback(text, "python.org")
     assert await resolve(live_mcp_client.score([feedback])) == "success"
 
 
@@ -206,11 +208,10 @@ async def test_mcp_batch_search(live_mcp_client: MCPClient | AsyncMCPClient) -> 
 
 
 async def test_mcp_extract(live_mcp_client: MCPClient | AsyncMCPClient) -> None:
-    text = await resolve(live_mcp_client.extract(EXTRACT_URL))
-    assert "# anysearch-py" in text
     result = await resolve(
         live_mcp_client.call_tool(ExtractArguments.from_url(EXTRACT_URL))
     )
+    assert "# anysearch-py" in result.text
     assert result.structured_content
     assert result.structured_content["url"] == EXTRACT_URL
     content = result.structured_content["content"]
@@ -226,6 +227,7 @@ async def test_mcp_extract(live_mcp_client: MCPClient | AsyncMCPClient) -> None:
         ("search", {}, "query"),
         ("extract", {"url": "ftp://example.com"}, "url"),
         ("get_sub_domains", {}, "domain"),
+        ("get_sub_domains", {"domain": "general"}, "vertical"),
         ("batch_search", {"queries": []}, "queries"),
         ("batch_search", {"queries": [{"query": QUERY}, {}]}, "query"),
         ("score", {"feedbacks": []}, "feedbacks"),
@@ -249,6 +251,7 @@ async def test_mcp_server_validation(
     [
         ("POST", "/v1/search", {"query": QUERY, "max_results": 1}),
         ("POST", "/v1/extract", {"url": EXTRACT_URL}),
+        ("GET", "/v1/domains", None),
         ("GET", "/v1/sub-domains?domain=code", None),
     ],
 )

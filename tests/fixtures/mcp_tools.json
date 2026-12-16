@@ -1,5 +1,5 @@
 {
-  "captured_at": "2026-12-02",
+  "captured_at": "2026-12-16",
   "protocolVersion": "2025-11-25",
   "serverInfo": {
     "name": "anysearch-mcp-server",
@@ -16,7 +16,7 @@
       "inputSchema": {
         "properties": {
           "queries": {
-            "description": "Array of search requests (max 5). Each item follows the search tool schema: query is required; domain, sub_domain, sub_domain_params are optional. For general queries, omit all domain fields. For vertical queries, domain + sub_domain + sub_domain_params MUST come from get_sub_domains output.",
+            "description": "Array of 1\u20135 search requests. Each item requires `query` and can use: (1) vertical `domain` + `sub_domain` (+ `sub_domain_params`) from get_sub_domains, (2) direct real-time general `domain:\"general\"`, `sub_domain:\"general.realtime\"` (no get_sub_domains; ONLY for breaking/recent info), or (3) standard general (omit all domain fields; for historical, evergreen, or non-breaking web search).",
             "items": {
               "additionalProperties": true,
               "type": "object"
@@ -82,47 +82,45 @@
       "inputSchema": {
         "properties": {
           "domain": {
-            "description": "Filter by a single domain. Ignored if domains is provided.",
+            "description": "Filter by a single vertical domain (do not pass \"general\"). Ignored if domains is provided.",
             "enum": [
               "academic",
               "agriculture",
               "business",
               "code",
+              "cybersecurity",
               "energy",
               "environment",
               "film",
               "finance",
               "gaming",
-              "general",
               "health",
               "ip",
               "legal",
               "resource",
-              "security",
               "social_media",
               "travel"
             ],
             "type": "string"
           },
           "domains": {
-            "description": "Batch query for multiple domains in a single call. Takes priority over domain. Each item must be a valid domain value. Max 5.",
+            "description": "Batch query up to 5 vertical domains in one call (do not pass \"general\"). Takes priority over domain.",
             "items": {
               "enum": [
                 "academic",
                 "agriculture",
                 "business",
                 "code",
+                "cybersecurity",
                 "energy",
                 "environment",
                 "film",
                 "finance",
                 "gaming",
-                "general",
                 "health",
                 "ip",
                 "legal",
                 "resource",
-                "security",
                 "social_media",
                 "travel"
               ],
@@ -191,12 +189,13 @@
       "inputSchema": {
         "properties": {
           "domain": {
-            "description": "OPTIONAL. Domain for vertical routing. Omit entirely for general search (Path 1). When provided (Path 2), you MUST first call get_sub_domains to obtain valid sub_domain and params \u2014 never guess them.",
+            "description": "OPTIONAL. Target domain. For vertical domains (anything other than \"general\"), MUST call get_sub_domains first to obtain valid sub_domain and params. For breaking / live / recent-days-or-weeks general web queries ONLY, pass domain=\"general\" with sub_domain=\"general.realtime\" directly (no get_sub_domains needed). Omit entirely for historical events, evergreen queries, or non-breaking general web searches.",
             "enum": [
               "academic",
               "agriculture",
               "business",
               "code",
+              "cybersecurity",
               "energy",
               "environment",
               "film",
@@ -207,7 +206,6 @@
               "ip",
               "legal",
               "resource",
-              "security",
               "social_media",
               "travel"
             ],
@@ -225,12 +223,12 @@
             "type": "string"
           },
           "sub_domain": {
-            "description": "OPTIONAL. Vertical sub-domain from get_sub_domains output. Required only when `domain` is provided. Omit entirely for general search (Path 1).",
+            "description": "OPTIONAL. Required when domain is provided. For vertical domains, MUST come verbatim from get_sub_domains output (never guess). For breaking/live/recent-days-or-weeks general web search ONLY, pass \"general.realtime\" directly with domain=\"general\" (no get_sub_domains needed). Omit for historical, evergreen, or non-breaking general search.",
             "type": "string"
           },
           "sub_domain_params": {
             "additionalProperties": true,
-            "description": "OPTIONAL. Structured params from the get_sub_domains Parameters list. Only used with vertical search (Path 2). MUST obtain values from get_sub_domains \u2014 NEVER invent.",
+            "description": "OPTIONAL. Structured params from the get_sub_domains Parameters list. Only for vertical domains \u2014 never invent. Omit for general or general.realtime.",
             "properties": {},
             "type": "object"
           }

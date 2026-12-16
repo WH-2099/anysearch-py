@@ -21,6 +21,7 @@ from .models import (
     APIErrorDetails,
     BatchSearchArguments,
     Domain,
+    DomainsResponse,
     ExtractArguments,
     ExtractRequest,
     ExtractResponse,
@@ -47,22 +48,12 @@ from .models import (
     ToolName,
     Zone,
 )
-from .registration import (
-    BotChallengeResponse,
-    BotRegistrationRequest,
-    BotRegistrationResponse,
-    EmailRegistrationRequest,
-    EmailRegistrationResponse,
-)
 
 API_BASE_URL = "https://api.anysearch.com"
 REST_SEARCH_PATH = "/v1/search"
 REST_EXTRACT_PATH = "/v1/extract"
+REST_DOMAINS_PATH = "/v1/domains"
 REST_SUB_DOMAINS_PATH = "/v1/sub-domains"
-EMAIL_REGISTER_PATH = "/v1/auth/email/register"
-BOT_CHALLENGE_PATH = "/v1/api/bot/challenge"
-BOT_REGISTER_PATH = "/v1/api/bot/register"
-_REGISTRATION_PATHS = {EMAIL_REGISTER_PATH, BOT_CHALLENGE_PATH, BOT_REGISTER_PATH}
 MCP_PATH = "/mcp"
 MCP_CLIENT = "mcp/1.0.0"
 USER_AGENT = f"anysearch-py/{version('anysearch-py')}"
@@ -98,7 +89,14 @@ class _HTTPClient:
         if self.owns_http:
             self.http = self._pool_type(timeout=timeout, retries=retries)
 
-    def _headers(self, path: str) -> dict[str, str]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: JsonObject | None,
+        fields: Sequence[tuple[str, str]] | None,
+    ) -> Any:
+        url = f"{self.base_url.rstrip('/')}/{path.lstrip('/')}"
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -106,13 +104,11 @@ class _HTTPClient:
         }
         if self._mcp_client:
             headers["X-Anysearch-Client"] = self._mcp_client
-        endpoint = "/" + path.partition("?")[0].strip("/")
-        if self.api_key and endpoint not in _REGISTRATION_PATHS:
+        if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        return headers
-
-    def _url(self, path: str) -> str:
-        return f"{self.base_url.rstrip('/')}/{path.lstrip('/')}"
+        return self.http.request(
+            method, url, headers=headers, json=payload, fields=fields
+        )
 
     @staticmethod
     def _decode_response(response: Any, raw: bytes) -> Any:
@@ -126,7 +122,6 @@ class _HTTPClient:
                 raise ResponseDecodeError(msg, raw=raw) from exc
             payload = raw
 
-        # The registration gateway can append its ID after the proxy's ID.
         header_ids = response.headers.get("X-Request-ID", "")
         request_id = header_ids.rpartition(",")[2].strip() or None
         if isinstance(payload, dict) and ("code" in payload or "jsonrpc" in payload):
@@ -160,8 +155,7 @@ class _SyncHTTPClient(_HTTPClient):
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc_info: object) -> None:
-        del exc_info
+    def __exit__(self, *_exc_info: object) -> None:
         self.close()
 
     def close(self) -> None:
@@ -177,13 +171,7 @@ class _SyncHTTPClient(_HTTPClient):
         fields: Sequence[tuple[str, str]] | None = None,
     ) -> Any:
         try:
-            response = self.http.request(
-                method,
-                self._url(path),
-                headers=self._headers(path),
-                json=payload,
-                fields=fields,
-            )
+            response = self._request(method, path, payload, fields)
             return self._decode_response(response, response.data)
         except urllib3.exceptions.HTTPError as exc:
             msg = "AnySearch HTTP request failed"
@@ -196,8 +184,7 @@ class _AsyncHTTPClient(_HTTPClient):
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, *exc_info: object) -> None:
-        del exc_info
+    async def __aexit__(self, *_exc_info: object) -> None:
         await self.aclose()
 
     async def aclose(self) -> None:
@@ -213,13 +200,7 @@ class _AsyncHTTPClient(_HTTPClient):
         fields: Sequence[tuple[str, str]] | None = None,
     ) -> Any:
         try:
-            response = await self.http.request(
-                method,
-                self._url(path),
-                headers=self._headers(path),
-                json=payload,
-                fields=fields,
-            )
+            response = await self._request(method, path, payload, fields)
             return self._decode_response(response, await response.data)
         except urllib3.exceptions.HTTPError as exc:
             msg = "AnySearch HTTP request failed"
@@ -240,7 +221,7 @@ class Client(_SyncHTTPClient):
         params: Mapping[str, JsonValue] | None = None,
         output_format: OutputFormat | str | None = None,
     ) -> SearchResponse:
-        search_request = SearchRequest.from_input(
+        request = SearchRequest.from_input(
             query,
             max_results=max_results,
             tag=tag,
@@ -249,17 +230,17 @@ class Client(_SyncHTTPClient):
             params=params,
             output_format=output_format,
         )
-        payload = self.request_json(
-            "POST", REST_SEARCH_PATH, search_request.to_payload()
-        )
+        payload = self.request_json("POST", REST_SEARCH_PATH, request.to_payload())
         return SearchResponse.from_payload(payload)
 
     def extract(self, url: ExtractRequest | str) -> ExtractResponse:
-        request = (
-            url if isinstance(url, ExtractRequest) else ExtractRequest.from_url(url)
-        )
+        request = ExtractRequest.from_url(url)
         payload = self.request_json("POST", REST_EXTRACT_PATH, request.to_payload())
         return ExtractResponse.from_payload(payload)
+
+    def get_domains(self) -> DomainsResponse:
+        payload = self.request_json("GET", REST_DOMAINS_PATH)
+        return DomainsResponse.from_payload(payload)
 
     def get_sub_domains(
         self,
@@ -272,20 +253,6 @@ class Client(_SyncHTTPClient):
             "GET", REST_SUB_DOMAINS_PATH, fields=request.to_query_params()
         )
         return SubDomainsResponse.from_payload(payload)
-
-    def register_email(self, email: str) -> EmailRegistrationResponse:
-        request = EmailRegistrationRequest(email=email)
-        payload = self.request_json("POST", EMAIL_REGISTER_PATH, request.to_payload())
-        return EmailRegistrationResponse.from_payload(payload)
-
-    def get_bot_challenge(self) -> BotChallengeResponse:
-        payload = self.request_json("POST", BOT_CHALLENGE_PATH, {})
-        return BotChallengeResponse.from_payload(payload)
-
-    def register_bot(self, challenge_id: str, answer: str) -> BotRegistrationResponse:
-        request = BotRegistrationRequest(challenge_id=challenge_id, answer=answer)
-        payload = self.request_json("POST", BOT_REGISTER_PATH, request.to_payload())
-        return BotRegistrationResponse.from_payload(payload)
 
 
 @dataclass(kw_only=True)
@@ -325,7 +292,7 @@ class MCPClient(_MCPClient, _SyncHTTPClient):
 
     def search(
         self,
-        query: SearchArguments | str | Mapping[str, Any],
+        query: SearchArgumentInput,
         *,
         domain: Domain | str | None = None,
         sub_domain: str | None = None,
@@ -390,7 +357,7 @@ class AsyncClient(_AsyncHTTPClient):
         params: Mapping[str, JsonValue] | None = None,
         output_format: OutputFormat | str | None = None,
     ) -> SearchResponse:
-        search_request = SearchRequest.from_input(
+        request = SearchRequest.from_input(
             query,
             max_results=max_results,
             tag=tag,
@@ -400,18 +367,20 @@ class AsyncClient(_AsyncHTTPClient):
             output_format=output_format,
         )
         payload = await self.request_json(
-            "POST", REST_SEARCH_PATH, search_request.to_payload()
+            "POST", REST_SEARCH_PATH, request.to_payload()
         )
         return SearchResponse.from_payload(payload)
 
     async def extract(self, url: ExtractRequest | str) -> ExtractResponse:
-        request = (
-            url if isinstance(url, ExtractRequest) else ExtractRequest.from_url(url)
-        )
+        request = ExtractRequest.from_url(url)
         payload = await self.request_json(
             "POST", REST_EXTRACT_PATH, request.to_payload()
         )
         return ExtractResponse.from_payload(payload)
+
+    async def get_domains(self) -> DomainsResponse:
+        payload = await self.request_json("GET", REST_DOMAINS_PATH)
+        return DomainsResponse.from_payload(payload)
 
     async def get_sub_domains(
         self,
@@ -424,26 +393,6 @@ class AsyncClient(_AsyncHTTPClient):
             "GET", REST_SUB_DOMAINS_PATH, fields=request.to_query_params()
         )
         return SubDomainsResponse.from_payload(payload)
-
-    async def register_email(self, email: str) -> EmailRegistrationResponse:
-        request = EmailRegistrationRequest(email=email)
-        payload = await self.request_json(
-            "POST", EMAIL_REGISTER_PATH, request.to_payload()
-        )
-        return EmailRegistrationResponse.from_payload(payload)
-
-    async def get_bot_challenge(self) -> BotChallengeResponse:
-        payload = await self.request_json("POST", BOT_CHALLENGE_PATH, {})
-        return BotChallengeResponse.from_payload(payload)
-
-    async def register_bot(
-        self, challenge_id: str, answer: str
-    ) -> BotRegistrationResponse:
-        request = BotRegistrationRequest(challenge_id=challenge_id, answer=answer)
-        payload = await self.request_json(
-            "POST", BOT_REGISTER_PATH, request.to_payload()
-        )
-        return BotRegistrationResponse.from_payload(payload)
 
 
 class AsyncMCPClient(_MCPClient, _AsyncHTTPClient):
@@ -470,7 +419,7 @@ class AsyncMCPClient(_MCPClient, _AsyncHTTPClient):
 
     async def search(
         self,
-        query: SearchArguments | str | Mapping[str, Any],
+        query: SearchArgumentInput,
         *,
         domain: Domain | str | None = None,
         sub_domain: str | None = None,

@@ -109,6 +109,23 @@ async def test_rest_extract(
     assert response.data.content.startswith("# anysearch-py")
 
 
+async def test_rest_domains(
+    rest_client: Client | AsyncClient, server: HTTPServer, api_key: str | None
+) -> None:
+    server.expect_ordered_request(
+        "/v1/domains", method="GET", query_string=""
+    ).respond_with_json(sample("rest_domains")["body"])
+    response = await resolve(rest_client.get_domains())
+    code = next(item for item in response.data.domains if item.domain == "code")
+    assert code.description
+    assert code.sub_domain_count == 3
+    request = server.log[0][0]
+    assert request.data == b""
+    assert request.headers.get("Authorization") == (
+        f"Bearer {api_key}" if api_key else None
+    )
+
+
 @pytest.mark.parametrize(
     ("selectors", "query_string"),
     [
@@ -119,7 +136,7 @@ async def test_rest_extract(
         ),
     ],
 )
-async def test_rest_domains(
+async def test_rest_sub_domains(
     rest_client: Client | AsyncClient,
     server: HTTPServer,
     selectors: dict[str, Any],
@@ -127,10 +144,14 @@ async def test_rest_domains(
 ) -> None:
     server.expect_ordered_request(
         "/v1/sub-domains", method="GET", query_string=query_string
-    ).respond_with_json(sample("rest_domains")["body"])
+    ).respond_with_json(sample("rest_sub_domains")["body"])
     response = await resolve(rest_client.get_sub_domains(**selectors))
     assert response.ok
-    assert response.data.domains[0].sub_domains
+    capabilities = {
+        item.sub_domain: item for item in response.data.domains[0].sub_domains
+    }
+    assert not capabilities[SearchTag.CODE_DOC].params["library"].required
+    assert "read_id" in capabilities[SearchTag.CODE_QA].params
     assert server.log[0][0].data == b""
 
 
@@ -143,6 +164,18 @@ async def test_rest_domains(
             {"max_results": 1.5},
             "search",
             {"query": "pytest", "max_results": 1.5},
+            "mcp_search",
+        ),
+        (
+            "search",
+            ("Python news this week",),
+            {"domain": Domain.GENERAL, "sub_domain": SearchTag.GENERAL_REALTIME},
+            "search",
+            {
+                "query": "Python news this week",
+                "domain": "general",
+                "sub_domain": "general.realtime",
+            },
             "mcp_search",
         ),
         (
@@ -240,7 +273,7 @@ async def test_rest_domains(
         (
             "get_sub_domains",
             (),
-            {"domain": "unused", "domains": ["code", "finance"]},
+            {"domain": Domain.GENERAL, "domains": ["code", "finance"]},
             "get_sub_domains",
             {"domains": ["code", "finance"]},
             "mcp_domains",
@@ -268,6 +301,7 @@ async def test_rest_domains(
     ],
     ids=[
         "search-string",
+        "search-realtime",
         "search-model",
         "search-mapping",
         "search-vertical",
@@ -427,6 +461,7 @@ async def test_headers_and_base_url(
         "rest_missing_query",
         "rest_invalid_url",
         "rest_missing_domains",
+        "rest_unknown_domain",
         "rest_invalid_auth",
     ],
 )
@@ -480,21 +515,36 @@ async def test_invalid_json_preserves_bytes(
     assert isinstance(caught.value.__cause__, ValueError)
 
 
-@pytest.mark.parametrize("body_id", [None, "", "body-id"])
+@pytest.mark.parametrize(
+    ("body_id", "nested_id", "expected_id"),
+    [
+        (None, None, "header-id"),
+        ("", None, "header-id"),
+        (None, "nested-id", "nested-id"),
+        ("body-id", "nested-id", "body-id"),
+    ],
+)
 async def test_rest_business_error_uses_request_id(
-    rest_client: Client | AsyncClient, server: HTTPServer, body_id: str | None
+    rest_client: Client | AsyncClient,
+    server: HTTPServer,
+    body_id: str | None,
+    nested_id: str | None,
+    expected_id: str,
 ) -> None:
-    payload = {"code": -1, "message": "No quota", "data": {"quota_remaining": 0}}
+    data: dict[str, object] = {"quota_remaining": 0}
+    if nested_id:
+        data["request_id"] = nested_id
+    payload = {"code": -1, "message": "No quota", "data": data}
     if body_id is not None:
         payload["request_id"] = body_id
     server.expect_ordered_request("/v1/search").respond_with_json(
-        payload, headers={"x-request-id": "header-id"}
+        payload, headers={"x-request-id": "proxy-id, header-id"}
     )
     with pytest.raises(APIError) as caught:
         await resolve(rest_client.search("pytest"))
     assert type(caught.value) is APIError
-    assert caught.value.request_id == (body_id or "header-id")
-    assert caught.value.data == {"quota_remaining": 0}
+    assert caught.value.request_id == expected_id
+    assert caught.value.data == data
 
 
 @pytest.mark.parametrize(
@@ -536,12 +586,22 @@ async def test_mcp_rejects_mismatched_response_id(
         await resolve(mcp_client.search("pytest"))
 
 
-@pytest.mark.parametrize("query", [" ", SearchRequest(query="pytest")])
+@pytest.mark.parametrize(
+    ("query", "options"),
+    [
+        (" ", {"max_results": 0}),
+        (SearchRequest(query="pytest"), {"max_results": 1}),
+        ("pytest", {"params": [("library", "pytest")]}),
+    ],
+)
 async def test_invalid_rest_arguments_fail_before_network(
-    rest_client: Client | AsyncClient, server: HTTPServer, query: str | SearchRequest
+    rest_client: Client | AsyncClient,
+    server: HTTPServer,
+    query: str | SearchRequest,
+    options: dict[str, Any],
 ) -> None:
-    with pytest.raises(ValueError, match=r"max_results|SearchRequest"):
-        await resolve(rest_client.search(query, max_results=0))
+    with pytest.raises(ValueError, match=r"max_results|SearchRequest|params"):
+        await resolve(rest_client.search(query, **options))
     assert not server.log
 
 
@@ -549,6 +609,13 @@ async def test_invalid_rest_arguments_fail_before_network(
     ("method", "args", "kwargs", "error"),
     [
         ("search", (SearchArguments(query="pytest"),), {"max_results": 1}, ValueError),
+        (
+            "search",
+            ("pytest",),
+            {"domain": "code", "sub_domain": "code.qa", "sub_domain_params": []},
+            ValidationError,
+        ),
+        ("call_tool", ("search", [("query", "pytest")]), {}, ValidationError),
         ("batch_search", ("abc",), {}, TypeError),
         (
             "batch_search",
@@ -558,6 +625,8 @@ async def test_invalid_rest_arguments_fail_before_network(
         ),
         ("score", ([],), {}, ValidationError),
         ("get_sub_domains", (), {}, ValidationError),
+        ("get_sub_domains", (), {"domain": Domain.GENERAL}, ValidationError),
+        ("get_sub_domains", (), {"domains": ["code", "general"]}, ValidationError),
         ("extract", ("ftp://example.com",), {}, ValidationError),
     ],
 )

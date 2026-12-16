@@ -11,7 +11,7 @@ from typing import Any
 from dotenv import dotenv_values
 from pydantic import SecretStr
 
-from anysearch_py import AsyncClient, AsyncMCPClient, Client, MCPClient
+from anysearch_py import AsyncClient, AsyncMCPClient, Client, Domain, MCPClient
 
 type AnyClient = Client | AsyncClient | MCPClient | AsyncMCPClient
 
@@ -32,6 +32,14 @@ def mcp_payload(name: str, request_id: int = 1) -> dict[str, Any]:
 def tool_schemas() -> dict[str, Any]:
     data = json.loads((FIXTURES / "mcp_tools.json").read_text())
     return {tool["name"]: tool for tool in data["tools"]}
+
+
+def assert_mcp_domains(search: dict[str, Any], discovery: dict[str, Any]) -> None:
+    assert set(search["properties"]["domain"]["enum"]) == set(Domain)
+    selectors = discovery["properties"]
+    verticals = set(Domain) - {Domain.GENERAL}
+    assert set(selectors["domain"]["enum"]) == verticals
+    assert set(selectors["domains"]["items"]["enum"]) == verticals
 
 
 async def resolve[ValueT](value: ValueT | Awaitable[ValueT]) -> ValueT:
@@ -60,7 +68,7 @@ def load_api_key(env_file: Path) -> SecretStr | None:
 def redact(text: str, api_key: SecretStr | None = None) -> str:
     if api_key is not None:
         text = text.replace(api_key.get_secret_value(), "<redacted>")
-    # Anonymous HTTP 402 messages can contain freshly generated credentials.
+    # Older HTTP 402 messages included credentials in the response text.
     return re.sub(
         r"(?im)((?:api_key|password|username)\s*=)[^\r\n\\]+",
         r"\1<redacted>",

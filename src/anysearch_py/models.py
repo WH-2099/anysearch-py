@@ -43,6 +43,16 @@ _JSON_VALUE = TypeAdapter(JsonValue)
 _EXTRACT_BODY_LIMIT = 16 * 1024
 
 
+def _provided(**options: object) -> dict[str, object]:
+    return {key: value for key, value in options.items() if value is not None}
+
+
+def _is_non_string_sequence(value: object) -> bool:
+    return isinstance(value, Sequence) and not isinstance(
+        value, str | bytes | bytearray
+    )
+
+
 class StrictRequestModel(BaseModel):
     """Base class for outbound payloads."""
 
@@ -78,6 +88,7 @@ class Domain(StrEnum):
     AGRICULTURE = "agriculture"
     BUSINESS = "business"
     CODE = "code"
+    CYBERSECURITY = "cybersecurity"
     ENERGY = "energy"
     ENVIRONMENT = "environment"
     FILM = "film"
@@ -88,27 +99,28 @@ class Domain(StrEnum):
     IP = "ip"
     LEGAL = "legal"
     RESOURCE = "resource"
-    SECURITY = "security"
     SOCIAL_MEDIA = "social_media"
     TRAVEL = "travel"
 
 
 class SearchTag(StrEnum):
     ACADEMIC_CITATION = "academic.citation"
-    ACADEMIC_DATASET = "academic.dataset"
     ACADEMIC_PAPER = "academic.paper"
-    ACADEMIC_PERSON = "academic.person"
     AGRICULTURE_STATS = "agriculture.stats"
     BUSINESS_COMPANY = "business.company"
     BUSINESS_JOBS = "business.jobs"
     BUSINESS_PEOPLE = "business.people"
-    BUSINESS_TRADE = "business.trade"
     CODE_DOC = "code.doc"
+    CODE_QA = "code.qa"
     CODE_SNIPPET = "code.snippet"
+    CYBERSECURITY_ASSET = "cybersecurity.asset"
+    CYBERSECURITY_MALWARE = "cybersecurity.malware"
+    CYBERSECURITY_THREAT_INTEL = "cybersecurity.threat_intel"
+    CYBERSECURITY_VULN = "cybersecurity.vuln"
     ENERGY_ELECTRICITY = "energy.electricity"
     ENERGY_PRODUCTION = "energy.production"
     ENVIRONMENT_AQI = "environment.aqi"
-    FILM_TORRENT = "film.torrent"
+    FILM_INFO = "film.info"
     FINANCE_CALENDAR = "finance.calendar"
     FINANCE_FUNDAMENTAL = "finance.fundamental"
     FINANCE_MACRO = "finance.macro"
@@ -118,19 +130,16 @@ class SearchTag(StrEnum):
     GAMING_ESPORTS = "gaming.esports"
     GAMING_STORE = "gaming.store"
     GENERAL_GENERAL = "general.general"
+    GENERAL_REALTIME = "general.realtime"
     HEALTH_DRUG = "health.drug"
     HEALTH_STATS = "health.stats"
     HEALTH_TRIAL = "health.trial"
-    IP_GLOBAL = "ip.global"
+    IP_PATENT = "ip.patent"
     LEGAL_ENFORCEMENT = "legal.enforcement"
     LEGAL_JUDICIAL = "legal.judicial"
     LEGAL_LEGISLATION = "legal.legislation"
     RESOURCE_IMAGE = "resource.image"
     RESOURCE_VIDEO = "resource.video"
-    SECURITY_ASSET = "security.asset"
-    SECURITY_MALWARE = "security.malware"
-    SECURITY_THREAT_INTEL = "security.threat_intel"
-    SECURITY_VULN = "security.vuln"
     SOCIAL_MEDIA_SOCIAL_MEDIA = "social_media.social_media"
     TRAVEL_FLIGHT = "travel.flight"
     TRAVEL_FLIGHT_STATUS = "travel.flight_status"
@@ -177,18 +186,14 @@ class SearchRequest(StrictRequestModel):
         params: Mapping[str, JsonValue] | None = None,
         output_format: OutputFormat | str | None = None,
     ) -> SearchRequest:
-        modifiers = {
-            key: value
-            for key, value in {
-                "max_results": max_results,
-                "tag": tag,
-                "zone": zone,
-                "language": language,
-                "params": dict(params) if params is not None else None,
-                "format": output_format,
-            }.items()
-            if value is not None
-        }
+        modifiers = _provided(
+            max_results=max_results,
+            tag=tag,
+            zone=zone,
+            language=language,
+            params=params,
+            format=output_format,
+        )
         if isinstance(query, SearchRequest):
             if modifiers:
                 msg = "keyword arguments cannot be combined with SearchRequest"
@@ -204,6 +209,8 @@ class SearchResult(ResponseModel):
     url: AnyHttpUrl
     snippet: str | None = None
     content: str | None = None
+    published_at: str | None = None
+    metadata: JsonValue = None
 
 
 class SearchMetadata(ResponseModel):
@@ -307,15 +314,12 @@ class APIEnvelope[DataT](ResponseModel):
     @classmethod
     def from_payload(cls, payload: Any) -> Self:
         try:
-            APIEnvelope[Any].model_validate(payload).raise_if_error()
-        except ValidationError as exc:
-            msg = "response does not match the AnySearch envelope schema"
-            raise ResponseValidationError(msg, payload=payload) from exc
-
-        try:
+            # Error data can have a different shape from the endpoint's success data.
+            if not isinstance(payload, dict) or payload.get("code") != 0:
+                APIEnvelope[Any].model_validate(payload).raise_if_error()
             return cls.model_validate(payload)
         except ValidationError as exc:
-            msg = "successful response does not match the documented schema"
+            msg = f"response does not match the {cls.__name__} schema"
             raise ResponseValidationError(msg, payload=payload) from exc
 
 
@@ -329,7 +333,9 @@ class _ExtractURL(StrictRequestModel):
     url: AnyHttpUrl
 
     @classmethod
-    def from_url(cls, url: str) -> Self:
+    def from_url(cls, url: Self | str) -> Self:
+        if isinstance(url, cls):
+            return url
         return cls.model_validate({"url": url})
 
 
@@ -354,6 +360,26 @@ class ExtractResponse(APIEnvelope[ExtractData]):
     data: ExtractData
 
 
+class DomainSummary(ResponseModel):
+    domain: str
+    description: str
+    sub_domain_count: StrictInt = Field(ge=0)
+
+
+class _DiscoveryData(ResponseModel):
+    billing_contract_version: StrictInt | None = None
+    topology_generation: str | None = None
+    topology_version: StrictInt | None = None
+
+
+class DomainsData(_DiscoveryData):
+    domains: tuple[DomainSummary, ...]
+
+
+class DomainsResponse(APIEnvelope[DomainsData]):
+    data: DomainsData
+
+
 class _DomainSelector(StrictRequestModel):
     domain: NonEmptyString | None = None
     domains: tuple[NonEmptyString, ...] | None = Field(default=None, min_length=1)
@@ -365,19 +391,10 @@ class _DomainSelector(StrictRequestModel):
         domain: Domain | str | None = None,
         domains: Sequence[Domain | str] | None = None,
     ) -> Self:
-        if isinstance(domains, str):
-            msg = "domains must be a sequence, not a string"
+        if domains is not None and not _is_non_string_sequence(domains):
+            msg = "domains must be a sequence of domain names"
             raise TypeError(msg)
-        return cls.model_validate(
-            {
-                "domain": domain,
-                "domains": tuple(domains) if domains is not None else None,
-            },
-        )
-
-
-class GetSubDomainsRequest(_DomainSelector):
-    """REST /v1/sub-domains selectors."""
+        return cls.model_validate({"domain": domain, "domains": domains})
 
     @model_validator(mode="after")
     def validate_domain_selector(self) -> Self:
@@ -385,6 +402,10 @@ class GetSubDomainsRequest(_DomainSelector):
             msg = "provide exactly one of domain or domains"
             raise ValueError(msg)
         return self
+
+
+class GetSubDomainsRequest(_DomainSelector):
+    """REST /v1/sub-domains selectors."""
 
     def to_query_params(self) -> list[tuple[str, str]]:
         domains = (self.domain,) if self.domain is not None else self.domains or ()
@@ -409,7 +430,7 @@ class DomainCapabilities(ResponseModel):
     sub_domains: tuple[SubDomain, ...]
 
 
-class SubDomainsData(ResponseModel):
+class SubDomainsData(_DiscoveryData):
     domains: tuple[DomainCapabilities, ...]
 
 
@@ -440,25 +461,19 @@ class SearchArguments(MCPArguments):
     @classmethod
     def from_input(
         cls,
-        arguments: SearchArguments | str | Mapping[str, Any],
+        arguments: SearchArgumentInput,
         *,
         domain: Domain | str | None = None,
         sub_domain: str | None = None,
         sub_domain_params: Mapping[str, JsonValue] | None = None,
         max_results: float | None = None,
     ) -> SearchArguments:
-        modifiers = {
-            key: value
-            for key, value in {
-                "domain": domain,
-                "sub_domain": sub_domain,
-                "sub_domain_params": (
-                    dict(sub_domain_params) if sub_domain_params is not None else None
-                ),
-                "max_results": max_results,
-            }.items()
-            if value is not None
-        }
+        modifiers = _provided(
+            domain=domain,
+            sub_domain=sub_domain,
+            sub_domain_params=sub_domain_params,
+            max_results=max_results,
+        )
         if isinstance(arguments, SearchArguments):
             if modifiers:
                 msg = "keyword arguments cannot be combined with SearchArguments"
@@ -466,7 +481,7 @@ class SearchArguments(MCPArguments):
             return arguments
         if isinstance(arguments, str):
             return cls.model_validate({"query": arguments, **modifiers})
-        return cls.model_validate({**dict(arguments), **modifiers})
+        return cls.model_validate({**arguments, **modifiers})
 
     @model_validator(mode="after")
     def validate_vertical_shape(self) -> Self:
@@ -497,38 +512,30 @@ class BatchSearchArguments(MCPArguments):
         sub_domain: str | None = None,
         sub_domain_params: Mapping[str, JsonValue] | None = None,
     ) -> BatchSearchArguments:
+        shared = _provided(
+            domain=domain, sub_domain=sub_domain, sub_domain_params=sub_domain_params
+        )
         if isinstance(queries, BatchSearchArguments):
-            if any(
-                value is not None for value in (domain, sub_domain, sub_domain_params)
-            ):
+            if shared:
                 msg = "shared arguments cannot be combined with BatchSearchArguments"
                 raise ValueError(msg)
             return queries
-        if isinstance(queries, str):
-            msg = "queries must be a sequence, not a string"
+        if not _is_non_string_sequence(queries):
+            msg = "queries must be a sequence of search inputs"
             raise TypeError(msg)
 
-        shared_params = (
-            dict(sub_domain_params) if sub_domain_params is not None else None
-        )
-        items: list[SearchArguments] = []
+        items = []
         for query in queries:
-            values: dict[str, Any]
-            if isinstance(query, SearchArguments):
-                values = query.to_payload()
-            elif isinstance(query, str):
-                values = {"query": query}
-            else:
-                values = dict(query)
-
-            if domain is not None and values.get("domain") is None:
-                values["domain"] = str(domain)
-            if sub_domain is not None and values.get("sub_domain") is None:
-                values["sub_domain"] = sub_domain
-            if shared_params is not None and values.get("sub_domain_params") is None:
-                values["sub_domain_params"] = shared_params
-            items.append(SearchArguments.model_validate(values))
-        return cls(queries=tuple(items))
+            item = query
+            if isinstance(query, str):
+                item = {"query": query, **shared}
+            elif isinstance(query, SearchArguments | Mapping):
+                item = dict(query)
+                for key, value in shared.items():
+                    if item.get(key) is None:
+                        item[key] = value
+            items.append(item)
+        return cls.model_validate({"queries": items})
 
 
 class GetSubDomainsArguments(_DomainSelector, MCPArguments):
@@ -542,16 +549,17 @@ class GetSubDomainsArguments(_DomainSelector, MCPArguments):
     @model_validator(mode="before")
     @classmethod
     def select_domains(cls, value: Any) -> Any:
-        if isinstance(value, Mapping):
-            domains = value.get("domains")
-            if isinstance(domains, list | tuple):
-                if domains:
-                    return {**value, "domain": None}
-                value = {**value, "domains": None}
-            if value.get("domain") is None and value.get("domains") is None:
-                msg = "provide domain or domains"
-                raise ValueError(msg)
+        if isinstance(value, Mapping) and _is_non_string_sequence(value.get("domains")):
+            ignored = "domain" if value["domains"] else "domains"
+            return {**value, ignored: None}
         return value
+
+    @model_validator(mode="after")
+    def validate_vertical_domains(self) -> Self:
+        if self.domain is Domain.GENERAL or Domain.GENERAL in (self.domains or ()):
+            msg = "get_sub_domains only accepts vertical domains, omit general"
+            raise ValueError(msg)
+        return self
 
 
 class ExtractArguments(_ExtractURL, MCPArguments):
@@ -730,12 +738,9 @@ class MCPToolCall(StrictRequestModel):
         if isinstance(arguments, MCPArguments):
             msg = "pass MCPArguments as the first argument"
             raise TypeError(msg)
-        return cls.model_validate(
-            {
-                "name": tool,
-                "arguments": dict(arguments) if arguments is not None else {},
-            },
-        )
+        if arguments is None:
+            return cls(name=tool)
+        return cls.model_validate({"name": tool, "arguments": arguments})
 
     def to_request(self, request_id: int) -> JSONRPCToolCallRequest:
         return JSONRPCToolCallRequest(id=request_id, params=self)

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from types import MappingProxyType
 from typing import Any, cast
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from anysearch_py import (
+    APIEnvelope,
     APIError,
     BatchSearchArguments,
     Domain,
+    DomainsResponse,
     ExtractArguments,
     ExtractRequest,
     ExtractResponse,
@@ -28,44 +31,8 @@ from anysearch_py import (
     SubDomainsResponse,
     ToolName,
 )
-
-
-def search_payload() -> dict[str, object]:
-    return {
-        "code": 0,
-        "message": "success",
-        "request_id": "req-1",
-        "data": {
-            "results": [
-                {
-                    "title": "Go 1.26 Release Notes",
-                    "url": "https://go.dev/doc/go1.26",
-                    "snippet": "Go 1.26 is a major release...",
-                    "content": "Detailed content here...",
-                },
-            ],
-            "metadata": {
-                "total_results": 1,
-                "search_time_ms": 946,
-            },
-        },
-    }
-
-
-def mcp_payload(text: str, *, is_error: bool = False) -> dict[str, object]:
-    return {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "result": {
-            "content": [
-                {
-                    "type": "text",
-                    "text": text,
-                },
-            ],
-            "isError": is_error,
-        },
-    }
+from anysearch_py.models import StrictRequestModel
+from tests.support import mcp_payload, sample
 
 
 @pytest.mark.parametrize(
@@ -177,11 +144,7 @@ def mcp_payload(text: str, *, is_error: bool = False) -> dict[str, object]:
     ],
 )
 def test_request_models_serialize_payload_matrix(
-    model: SearchRequest
-    | SearchArguments
-    | BatchSearchArguments
-    | GetSubDomainsArguments
-    | ExtractArguments,
+    model: StrictRequestModel,
     expected: dict[str, object],
 ) -> None:
     assert model.to_payload() == expected
@@ -246,19 +209,39 @@ def test_request_models_validate_core_rules(
         model.model_validate(payload)
 
 
-def parse_search(payload: dict[str, object]) -> SearchResponse:
-    return SearchResponse.from_payload(payload)
+def test_batch_errors_identify_each_invalid_query() -> None:
+    with pytest.raises(ValidationError) as caught:
+        BatchSearchArguments.from_queries([
+            "ok",
+            " ",
+            {"query": "x", "max_results": 11},
+            cast(Any, [("query", "y")]),
+        ])
+    assert [error["loc"] for error in caught.value.errors()] == [
+        ("queries", 1, "query"),
+        ("queries", 2, "max_results"),
+        ("queries", 3),
+    ]
 
 
-def parse_mcp(payload: dict[str, object]) -> object:
-    return MCPToolResponse.from_payload(payload)
+def test_batch_defaults_preserve_explicit_values_and_caller_input() -> None:
+    query = MappingProxyType({"query": "x", "domain": None, "sub_domain_params": {}})
+    batch = BatchSearchArguments.from_queries(
+        [query],
+        domain=Domain.CODE,
+        sub_domain="code.qa",
+        sub_domain_params={"library": "pytest-dev/pytest"},
+    )
+    assert batch.queries[0].domain == Domain.CODE
+    assert batch.queries[0].sub_domain_params == {}
+    assert query == {"query": "x", "domain": None, "sub_domain_params": {}}
 
 
 @pytest.mark.parametrize(
     ("parser", "payload", "expected_type", "expected_code"),
     [
         (
-            parse_search,
+            SearchResponse.from_payload,
             {
                 "code": -1,
                 "message": "Missing required params",
@@ -269,7 +252,7 @@ def parse_mcp(payload: dict[str, object]) -> object:
             -1,
         ),
         (
-            parse_mcp,
+            MCPToolResponse.from_payload,
             {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -279,8 +262,8 @@ def parse_mcp(payload: dict[str, object]) -> object:
             -32602,
         ),
         (
-            parse_mcp,
-            mcp_payload("tool failed", is_error=True),
+            MCPToolResponse.from_payload,
+            mcp_payload("mcp_missing_query"),
             JSONRPCError,
             None,
         ),
@@ -289,49 +272,31 @@ def parse_mcp(payload: dict[str, object]) -> object:
 def test_response_models_raise_typed_errors(
     parser: Callable[[dict[str, object]], object],
     payload: dict[str, object],
-    expected_type: type[Exception],
+    expected_type: type[APIError],
     expected_code: int | None,
 ) -> None:
     with pytest.raises(expected_type) as caught:
         parser(payload)
 
-    assert getattr(caught.value, "code", None) == expected_code
+    assert caught.value.code == expected_code
 
 
-def test_search_response_and_mcp_response_parse_success_payloads() -> None:
-    search_response = SearchResponse.from_payload(search_payload())
-    mcp_result = MCPToolResponse.from_payload(
-        mcp_payload("## finance Domain Capabilities")
-    )
-
-    assert search_response.data.results[0].title == "Go 1.26 Release Notes"
-    assert mcp_result.text == "## finance Domain Capabilities"
+@pytest.mark.parametrize("timestamp", ["2026-02-10T12:00:00Z", "3 hours ago", ""])
+def test_search_preserves_publication_time(timestamp: str) -> None:
+    body = sample("rest_search")["body"]
+    body["data"]["results"][0]["published_at"] = timestamp
+    result = SearchResponse.from_payload(body).data.results[0]
+    assert result.published_at == timestamp
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {
-            "code": False,
-            "message": "success",
-            "data": {
-                "results": [],
-                "metadata": {"total_results": 0, "search_time_ms": 0},
-            },
-        },
-        {
-            "code": 0,
-            "message": "success",
-            "data": {
-                "results": [],
-                "metadata": {"total_results": True, "search_time_ms": 0},
-            },
-        },
-    ],
-)
+@pytest.mark.parametrize(("code", "total"), [(False, 1), (0, True)])
 def test_search_response_rejects_coerced_integers(
-    payload: dict[str, object],
+    code: int,
+    total: int,
 ) -> None:
+    payload = sample("rest_search")["body"]
+    payload["code"] = code
+    payload["data"]["metadata"]["total_results"] = total
     with pytest.raises(ResponseValidationError):
         SearchResponse.from_payload(payload)
 
@@ -358,18 +323,23 @@ def test_request_factories_reject_ambiguous_inputs() -> None:
 
     with pytest.raises(ValueError, match="SearchRequest"):
         SearchRequest.from_input(request, max_results=10)
-    with pytest.raises(TypeError, match="sequence"):
-        BatchSearchArguments.from_queries("abc")
     with pytest.raises(ValueError, match="BatchSearchArguments"):
         BatchSearchArguments.from_queries(batch, domain=Domain.GENERAL)
-    with pytest.raises(TypeError, match="sequence"):
-        GetSubDomainsArguments.from_selector(domains="finance")
     with pytest.raises(ValueError, match="pre-built"):
         MCPToolCall.from_arguments(tool_call, {})
     with pytest.raises(ValueError, match="pre-built"):
         MCPToolCall.from_arguments(arguments, {})
     with pytest.raises(TypeError, match="first argument"):
         MCPToolCall.from_arguments(ToolName.SEARCH, cast(Any, arguments))
+
+
+@pytest.mark.parametrize("value", ["code", b"code", {"code": "query"}, {"code"}])
+def test_factories_reject_invalid_sequences(value: Any) -> None:
+    with pytest.raises(TypeError, match="sequence"):
+        BatchSearchArguments.from_queries(value)
+    for selector in (GetSubDomainsArguments, GetSubDomainsRequest):
+        with pytest.raises(TypeError, match="sequence"):
+            selector.from_selector(domains=value)
 
 
 @pytest.mark.parametrize(
@@ -411,7 +381,7 @@ def test_mcp_response_rejects_missing_or_conflicting_members(
 
 def test_mcp_response_id_must_match_request() -> None:
     with pytest.raises(ResponseValidationError, match="id"):
-        MCPToolResponse.from_payload(mcp_payload("ok"), expected_id=2)
+        MCPToolResponse.from_payload(mcp_payload("mcp_search"), expected_id=2)
 
 
 def test_search_supports_discovered_tags_and_optional_result_text() -> None:
@@ -434,10 +404,14 @@ def test_search_supports_discovered_tags_and_optional_result_text() -> None:
             "metadata": {"total_results": 2, "search_time_ms": 1},
         },
     })
-    assert response.data.results[0].snippet is None
-    assert str(response.data.results[0].url) == source_url
-    assert response.data.results[0].content is None
-    assert response.data.results[1].content == "# Extracted heading"
+    empty, markdown = response.data.results
+    assert empty.title == ""
+    assert str(empty.url) == source_url
+    assert empty.snippet is None
+    assert empty.content is None
+    assert empty.published_at is None
+    assert empty.metadata is None
+    assert markdown.content == "# Extracted heading"
 
 
 def test_rest_domain_selectors_preserve_repeated_parameters() -> None:
@@ -447,8 +421,6 @@ def test_rest_domain_selectors_preserve_repeated_parameters() -> None:
     assert GetSubDomainsRequest.from_selector(domain="unknown").to_query_params() == [
         ("domain", "unknown")
     ]
-    with pytest.raises(TypeError, match="sequence"):
-        GetSubDomainsRequest.from_selector(domains="code")
 
 
 def test_extract_accepts_long_http_urls() -> None:
@@ -488,9 +460,11 @@ def test_discovery_accepts_a_parameter_without_display_order() -> None:
     assert capability.params["item"].sort_order is None
 
 
-@pytest.mark.parametrize("model", [SearchResponse, ExtractResponse, SubDomainsResponse])
+@pytest.mark.parametrize(
+    "model", [SearchResponse, ExtractResponse, DomainsResponse, SubDomainsResponse]
+)
 def test_rest_envelopes_preserve_error_codes_before_validating_data(
-    model: type[SearchResponse | ExtractResponse | SubDomainsResponse],
+    model: type[APIEnvelope[Any]],
 ) -> None:
     with pytest.raises(APIError) as caught:
         model.from_payload({
